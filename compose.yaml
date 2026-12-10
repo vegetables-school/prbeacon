@@ -1,0 +1,103 @@
+services:
+  caddy:
+    image: caddy:2.11.9-alpine
+    user: '${PREVIEW_CADDY_UID:-0}:${PREVIEW_CADDY_GID:-0}'
+    ports:
+      - '${PREVIEW_HTTPS_PUBLISH:-443:8443}'
+    environment:
+      PREVIEW_HTTPS_PORT: 8443
+      XDG_CONFIG_HOME: /tmp/caddy-config
+      XDG_DATA_HOME: /tmp/caddy-data
+      PREVIEW_BASE_DOMAIN: ${PREVIEW_BASE_DOMAIN:-}
+      PREVIEW_UPLOAD_DOMAIN: ${PREVIEW_UPLOAD_DOMAIN:?Set the upload domain}
+      PREVIEW_REPOSITORY_ROOT: ${PREVIEW_REPOSITORY_ROOT:-invalid.invalid}
+      PREVIEW_REPOSITORY_ROOT_PATTERN: ${PREVIEW_REPOSITORY_ROOT_PATTERN:-invalid[.]invalid}
+      PREVIEW_REPOSITORY_TLS: load /run/repository-tls
+      PREVIEW_CADDY_TRUSTED_PROXIES: ${PREVIEW_CADDY_TRUSTED_PROXIES:-}
+      PREVIEW_CADDY_ADMIN: unix//tmp/prbeacon-caddy.sock
+      PREVIEW_TLS_CERT: /run/tls/fullchain.pem
+      PREVIEW_TLS_KEY: /run/tls/privkey.pem
+      PREVIEW_DUFS: dufs:5000
+      PREVIEW_PUBLISHER: publisher:8091
+      PREVIEW_RELEASE_ROOT: /srv/preview/published
+      PREVIEW_VISITS_LOG: /srv/preview/visits/preview-visits.json
+    volumes:
+      - ${PREVIEW_CODE_DIR:-.}/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${PREVIEW_CODE_DIR:-.}/Caddyfile.routes:/etc/caddy/Caddyfile.routes:ro
+      - ${PREVIEW_CONFIG_DIR:-.}/tls:/run/tls:ro
+      - ./state/public:/srv/preview/published:ro
+      - ./state/repository-tls:/run/repository-tls:ro
+      - type: bind
+        source: ./state/visits
+        target: /srv/preview/visits
+        bind:
+          create_host_path: false
+    networks: [edge, ingress, publication]
+    mem_limit: 256m
+    cpus: 0.60
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    tmpfs: ['/tmp:size=16m,mode=1777']
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -T 3 -O /dev/null http://127.0.0.1:9080/healthz &&
+          wget -q -T 3 -O /dev/null http://publisher:8091/healthz &&
+          wget -q -T 3 -O /dev/null http://dufs:5000/
+      interval: 5s
+      timeout: 15s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  dufs:
+    image: sigoden/dufs:v0.47.0
+    networks: [ingress]
+    mem_limit: 192m
+    cpus: 0.40
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    tmpfs: ['/tmp:size=16m']
+    user: '${PREVIEW_UID:-1000}:${PREVIEW_GID:-1000}'
+    command: ['/srv/preview/incoming', '--bind', '0.0.0.0', '--port', '5000', '--allow-upload']
+    volumes:
+      - ./state/public-incoming:/srv/preview/incoming
+    restart: unless-stopped
+
+  publisher:
+    build: ${PREVIEW_CODE_DIR:-.}
+    networks: [publication, outbound]
+    mem_limit: 384m
+    cpus: 0.75
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    tmpfs: ['/tmp:size=16m']
+    user: '${PREVIEW_UID:-1000}:${PREVIEW_GID:-1000}'
+    environment:
+      PREVIEW_BASE_DOMAIN: ${PREVIEW_BASE_DOMAIN:-}
+      PREVIEW_UPLOAD_DOMAIN: ${PREVIEW_UPLOAD_DOMAIN:?Set the upload domain}
+      PREVIEW_REPOSITORY_ROOT: ${PREVIEW_REPOSITORY_ROOT:-invalid.invalid}
+      PREVIEW_DOMAIN_SOCKET: /run/domain-provisioning/provision.sock
+      PREVIEW_GITHUB_READ_TOKEN: ${PREVIEW_GITHUB_READ_TOKEN:-}
+    command: ['/srv/preview/incoming', '/srv/preview/published', '/run/config/owners.json', '--bind', '0.0.0.0']
+    volumes:
+      - ${PREVIEW_CONFIG_DIR:-.}/owners.json:/run/config/owners.json:ro
+      - ./state/public-incoming:/srv/preview/incoming
+      - ./state/public:/srv/preview/published
+      - ./state/domain-provisioning:/run/domain-provisioning:ro
+      - ./state/rate-policy:/run/preview-policy:ro
+    restart: unless-stopped
+
+networks:
+  edge:
+  ingress:
+    internal: true
+  publication:
+    internal: true
+  outbound:

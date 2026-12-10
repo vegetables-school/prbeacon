@@ -1,0 +1,11 @@
+{
+  "name": "prbeacon",
+  "version": "0.1.0",
+  "description": "Install and manage the PRBeacon server",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.13.0" },
+  "bin": { "prbeacon": "./bin/prbeacon.mjs" },
+  "files": ["bin", "admin-ui/dist"],
+  "publishConfig": { "access": "public" }
+}

@@ -1,0 +1,3 @@
+services:
+  publisher:
+    image: ${PREVIEW_PUBLISHER_IMAGE:?Expected the installed publisher image}

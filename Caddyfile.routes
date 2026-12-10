@@ -1,0 +1,72 @@
+{
+	admin {$PREVIEW_CADDY_ADMIN:off}
+	servers {
+		{$PREVIEW_CADDY_TRUSTED_PROXIES}
+		client_ip_headers CF-Connecting-IP
+		timeouts {
+			read_body 3m
+		}
+	}
+	auto_https off
+	https_port {$PREVIEW_HTTPS_PORT:443}
+	default_bind {$PREVIEW_BIND:0.0.0.0}
+}
+
+http://:{$PREVIEW_HEALTH_PORT:9080} {
+	bind 127.0.0.1
+	respond /healthz 200
+	respond 404
+}
+
+{$PREVIEW_UPLOAD_DOMAIN} {
+	log_skip
+	tls {$PREVIEW_TLS_CERT} {$PREVIEW_TLS_KEY}
+
+	@archive {
+		method PUT
+		path_regexp ^/incoming/[1-9][0-9]{0,19}/[1-9][0-9]{0,9}/[a-f0-9]{40}/[1-9][0-9]{0,19}-[1-9][0-9]{0,8}\.zip$
+	}
+	handle @archive {
+		request_body {
+			max_size 100MiB
+		}
+		route {
+			forward_auth {$PREVIEW_PUBLISHER} {
+				uri /authorize
+				unhealthy_request_count 8
+			}
+			uri strip_prefix /incoming
+			reverse_proxy {$PREVIEW_DUFS} {
+				unhealthy_request_count 4
+				transport http {
+					max_conns_per_host 4
+				}
+				header_up -Authorization
+			}
+		}
+	}
+
+	@publish {
+		method POST
+		path_regexp ^/publish/[1-9][0-9]{0,19}$
+	}
+	handle @publish {
+		request_body {
+			max_size 2KiB
+		}
+		reverse_proxy {$PREVIEW_PUBLISHER} {
+			unhealthy_request_count 4
+			transport http {
+				max_conns_per_host 4
+			}
+		}
+	}
+
+	handle_errors 503 {
+		header Retry-After 5
+		header Cache-Control no-store
+		respond "Preview service is busy; rerun the workflow shortly." 503
+	}
+
+	respond 404
+}

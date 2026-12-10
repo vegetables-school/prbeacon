@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!requirements.txt
+!preview/
+!preview/oidc.py
+!preview/publish.py
+!preview/storage.py
+!preview/catalog.py
+!preview/rate_limits.py
+!preview/protocol.py
+!preview/limits.json

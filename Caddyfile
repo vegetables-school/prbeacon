@@ -1,0 +1,90 @@
+import Caddyfile.routes
+
+(serve_preview) {
+	@service_worker header Service-Worker script
+	respond @service_worker 403
+	root * {args[0]}
+	@page {
+		method GET
+		path */ *.html *.htm
+		not header Service-Worker script
+	}
+	forward_auth @page {$PREVIEW_PUBLISHER} {
+		uri /preview-limit?
+		header_up X-Preview-Directory {args[0]}
+		header_up X-Preview-Client {client_ip}
+		header_up -Cookie
+		header_up -Authorization
+	}
+	log_append visit_host {http.request.host}
+	log_append visit_page {http.request.uri.path}
+	log_append visit_type {http.response.header.Content-Type}
+	header {
+		Cache-Control "no-cache"
+		Content-Security-Policy "frame-ancestors 'self'"
+		Cross-Origin-Resource-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+	}
+	file_server
+}
+
+https:// {
+	tls {
+		{$PREVIEW_REPOSITORY_TLS}
+	}
+
+	log {
+		output file {$PREVIEW_VISITS_LOG:/tmp/preview-visits.json} {
+			mode 0600
+			roll_at 00:00
+			roll_size 4MiB
+			roll_keep 6
+			roll_keep_for 168h
+			roll_uncompressed
+		}
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
+	@skipVisit not {
+		method GET
+		header Accept *text/html*
+		expression {http.request.host}.endsWith(".{$PREVIEW_BASE_DOMAIN}") || {http.request.host}.endsWith(".{$PREVIEW_REPOSITORY_ROOT:invalid.invalid}")
+	}
+	log_skip @skipVisit
+
+	@repository_preview {
+		not host *.{$PREVIEW_BASE_DOMAIN}
+		vars_regexp {host} ^[a-z0-9][a-z0-9-]{0,62}[.][a-z0-9][a-z0-9-]{0,62}[.]{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$
+	}
+	@preview {
+		host *.{$PREVIEW_BASE_DOMAIN}
+		vars_regexp preview {host} ^([a-z0-9][a-z0-9-]{0,61}[a-z0-9])\.
+	}
+	@legacy {
+		host *.{$PREVIEW_BASE_DOMAIN}
+		vars_regexp legacy {host} ^pr-([1-9][0-9]{0,9})-r([1-9][0-9]{0,19})\.
+	}
+	handle @legacy {
+		@named_release file {
+			root {$PREVIEW_RELEASE_ROOT}/{re.legacy.2}/{re.legacy.1}
+			try_files .hostname.json
+		}
+		route {
+			respond @named_release 404
+			import serve_preview {$PREVIEW_RELEASE_ROOT}/{re.legacy.2}/{re.legacy.1}/current
+		}
+	}
+	handle @repository_preview {
+		import serve_preview {$PREVIEW_RELEASE_ROOT}/.hosts/{http.request.host}/current
+	}
+	handle @preview {
+		import serve_preview {$PREVIEW_RELEASE_ROOT}/.hosts/{re.preview.1}/current
+	}
+	respond 404
+}

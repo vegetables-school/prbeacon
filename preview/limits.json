@@ -1,0 +1,8 @@
+{
+  "repositoryQuotaBytes": 5368709120,
+  "rateLimits": {
+    "previewPerIpDay": 100,
+    "previewPerPrHour": 0,
+    "uploadsPerOwnerDay": 100
+  }
+}

@@ -1,0 +1,229 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cpSync, createWriteStream, mkdirSync, mkdtempSync, renameSync, rmSync, statfsSync } from 'node:fs'
+import { join } from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+
+import { replaceFile, stat } from './config.mjs'
+import { activeConfig, hasRunningVersionStack, restartVersion, serviceCommand } from './deployment.mjs'
+import { activeVersion, codeDirectory, imageName, readJson, releaseDirectory, validateVersion, versionPath } from './releases.mjs'
+
+const pendingFile = (root) => versionPath(root, 'pending-version')
+const maintenanceFile = (root) => join(root, 'state', 'rate-policy', 'update-maintenance')
+const catalogDirectory = (root) => join(root, 'state', 'public', '.preview-catalog')
+const catalogBackup = (root) => join(root, '.local', 'update-catalog-backup')
+
+export async function downloadAsset(source, asset, destination) {
+  const response = await source.asset(asset)
+  if (!response.ok || !response.body) throw new Error('无法下载版本产物。')
+  const hash = createHash('sha256')
+  let size = 0
+  const verify = new Transform({
+    transform(chunk, _encoding, callback) {
+      size += chunk.length
+      if (size > asset.size) return callback(new Error('下载产物超过声明大小。'))
+      hash.update(chunk)
+      callback(null, chunk)
+    },
+  })
+  await pipeline(Readable.fromWeb(response.body), verify, createWriteStream(destination, { flags: 'wx', mode: 0o600 }))
+  if (size !== asset.size || hash.digest('hex') !== asset.digest) throw new Error('下载产物的大小或 SHA-256 校验不一致。')
+}
+
+function command(executable, args) {
+  const env = { ...process.env }
+  delete env.PRBEACON_RELEASE_TOKEN
+  const result = spawnSync(executable, args, { env, encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 ** 2 })
+  if (result.error || result.status !== 0) throw new Error(`${executable} ${args[0]} 执行失败。`)
+  return result.stdout
+}
+
+function unpack(archive, destination) {
+  const names = command('tar', ['-tzf', archive]).trimEnd().split('\n')
+  const entries = command('tar', ['-tvzf', archive]).trimEnd().split('\n')
+  // Release packages contain only code and documentation, never links or deployment state.
+  const prefixes = /^(bootstrap|docs|examples|preview|scripts)\//
+  const rootFiles = new Set(['compose.yaml', 'compose.release.yaml', 'Caddyfile', 'Caddyfile.routes', 'Dockerfile', '.dockerignore',
+    '.env.example', 'requirements.txt', 'LICENSE', 'NOTICE', 'README.md', 'owners.example.json', 'prbeacon-version.json'])
+  if (names.length !== entries.length || names.length > 4000 ||
+      names.some((name, index) => !/^[-d]/.test(entries[index]) || !/^[A-Za-z0-9_./-]+$/.test(name) ||
+        name.split('/').some((part) => part === '..' || part === '.') ||
+        (!prefixes.test(name) && !rootFiles.has(name)))) {
+    throw new Error('版本包包含不允许的文件或链接。')
+  }
+  command('tar', ['-xzf', archive, '--no-same-owner', '--no-same-permissions', '-C', destination])
+}
+
+export async function withDeploymentLock(root, action) {
+  mkdirSync(join(root, '.local'), { recursive: true, mode: 0o700 })
+  const lock = spawn('flock', ['-n', '-E', '75', join(root, '.local', 'deployment.lock'),
+    'sh', '-c', 'printf locked; cat >/dev/null'], { stdio: ['pipe', 'pipe', 'ignore'] })
+  const exited = new Promise((resolve) => {
+    lock.once('error', resolve)
+    lock.once('close', resolve)
+  })
+  try {
+    const ready = await Promise.race([
+      new Promise((resolve) => lock.stdout.once('data', () => resolve(true))),
+      exited.then(() => false),
+    ])
+    if (!ready) throw new Error('无法取得部署锁，请确认 flock 可用且没有其他部署或续期任务。')
+    return await action()
+  } finally {
+    lock.stdin.destroy()
+    await exited
+  }
+}
+
+export async function stageRelease(root, source, candidate) {
+  validateVersion(candidate)
+  const releases = join(root, '.local', 'releases')
+  mkdirSync(releases, { recursive: true, mode: 0o700 })
+  const disk = statfsSync(releases)
+  if (disk.bavail * disk.bsize < (candidate.bundle.size + candidate.image.size) * 3 + 512 * 1024 ** 2) {
+    throw new Error('磁盘空间不足，无法下载并安装。')
+  }
+  const scratch = mkdtempSync(join(releases, 'staging-'))
+  try {
+    const bundle = join(scratch, 'bundle.tar.gz')
+    const image = join(scratch, 'publisher.tar.gz')
+    const code = join(scratch, 'code')
+    await downloadAsset(source, candidate.bundle, bundle)
+    await downloadAsset(source, candidate.image, image)
+    mkdirSync(code)
+    unpack(bundle, code)
+    const manifest = readJson(join(code, 'prbeacon-version.json'))
+    const bundled = validateVersion(manifest)
+    if (bundled.sha !== candidate.sha || bundled.tag !== candidate.tag) throw new Error('版本包与选中的提交不一致。')
+    if (manifest.publisherUpdateProtocol !== 1) throw new Error('此版本不支持暂停发布和清理，无法安全热更新。')
+    for (const path of ['compose.yaml', 'compose.release.yaml', 'Caddyfile', 'Caddyfile.routes',
+      'bootstrap/bin/prbeacon.mjs', 'bootstrap/admin-ui/dist/index.html']) {
+      if (!stat(join(code, path))?.isFile()) throw new Error('版本包缺少 ' + path)
+    }
+    const before = activeVersion(root)
+    const destination = releaseDirectory(root, candidate.tag)
+    if (stat(destination)) {
+      const old = validateVersion(readJson(join(destination, 'prbeacon-version.json')))
+      if (old.sha !== candidate.sha || [before?.current?.tag, before?.previous?.tag].includes(candidate.tag)) {
+        throw new Error('该版本目录已存在或正在用于回滚。请选择一个新的版本。')
+      }
+      rmSync(destination, { recursive: true })
+    }
+    const expectedImage = imageName(candidate.tag)
+    const loaded = command('docker', ['load', '-i', image])
+    if (!loaded.split(/\r?\n/).includes('Loaded image: ' + expectedImage)) {
+      throw new Error('镜像包未提供所选版本的发布器镜像。')
+    }
+    command('docker', ['image', 'inspect', expectedImage])
+    renameSync(code, destination)
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+export function writeUpdateResult(root, result) {
+  mkdirSync(join(root, '.local'), { recursive: true, mode: 0o700 })
+  replaceFile(versionPath(root, 'update-result'), JSON.stringify({ ...result, at: Date.now() }), 0o600)
+}
+
+function writeInstalled(root, installed) {
+  if (installed) replaceFile(versionPath(root, 'installed-version'), JSON.stringify(installed), 0o600)
+  else rmSync(versionPath(root, 'installed-version'), { force: true })
+}
+
+function stopPublisher(root, version) {
+  serviceCommand(root, activeConfig(root) || root, ['stop', 'publisher'], version)
+}
+
+function finishUpdate(root) {
+  rmSync(pendingFile(root), { force: true })
+  rmSync(maintenanceFile(root), { force: true })
+  rmSync(catalogBackup(root), { force: true, recursive: true })
+}
+
+function restore(root, transaction, restartStack, stopStackPublisher) {
+  if (transaction.catalog) {
+    stopStackPublisher(root, transaction.candidate)
+    const backup = catalogBackup(root)
+    if (transaction.catalog === 'present' && !stat(backup)?.isDirectory()) {
+      throw new Error('版本更新前的预览目录备份不可用。')
+    }
+    const catalog = catalogDirectory(root)
+    rmSync(catalog, { force: true, recursive: true })
+    if (transaction.catalog === 'present') {
+      cpSync(backup, catalog, { recursive: true, preserveTimestamps: true })
+      // Restore the original ownership rather than assigning restored SQLite files to the supervisor.
+      const info = stat(catalog)
+      if (`${info.uid}:${info.gid}` !== transaction.catalogOwner) {
+        command('chown', ['-R', transaction.catalogOwner, catalog])
+      }
+    }
+  }
+  writeInstalled(root, transaction.before)
+  if (transaction.stack) restartStack(root, transaction.before?.current ?? null)
+  finishUpdate(root)
+}
+
+export async function activateRelease(root, candidate, startAdmin, {
+  restartStack = restartVersion, stopStackPublisher = stopPublisher, stopAdmin, checkStack = () => hasRunningVersionStack(root),
+} = {}) {
+  const before = activeVersion(root)
+  const current = { tag: candidate.tag, sha: candidate.sha }
+  const transaction = { before, stack: checkStack(), candidate: current }
+  replaceFile(pendingFile(root), JSON.stringify(transaction), 0o600)
+  try {
+    if (transaction.stack) {
+      mkdirSync(join(root, 'state', 'rate-policy'), { recursive: true, mode: 0o755 })
+      replaceFile(maintenanceFile(root), 'paused\n', 0o644)
+      stopStackPublisher(root, before?.current ?? null)
+      const catalog = catalogDirectory(root)
+      const info = stat(catalog)
+      if (info?.isDirectory()) {
+        cpSync(catalog, catalogBackup(root), { recursive: true, preserveTimestamps: true })
+        transaction.catalog = 'present'
+        transaction.catalogOwner = `${info.uid}:${info.gid}`
+      } else {
+        transaction.catalog = 'absent'
+      }
+      replaceFile(pendingFile(root), JSON.stringify(transaction), 0o600)
+      restartStack(root, current)
+    }
+    await stopAdmin()
+    await startAdmin(codeDirectory(root, current), current)
+    writeInstalled(root, { current, previous: before?.current ?? null })
+  } catch (error) {
+    await stopAdmin()
+    let rollbackError
+    try {
+      restore(root, transaction, restartStack, stopStackPublisher)
+    } catch (rollback) {
+      rollbackError = rollback
+    }
+    try {
+      await startAdmin(codeDirectory(root, before?.current ?? null), before?.current ?? null)
+    } catch (rollback) {
+      rollbackError ??= rollback
+    }
+    writeUpdateResult(root, {
+      phase: 'error',
+      message: rollbackError ? `自动恢复未通过：${rollbackError.message}` : `更新失败，已恢复上一版。${error.message}`,
+    })
+    return
+  }
+  finishUpdate(root)
+  writeUpdateResult(root, { phase: 'success', message: '版本已更新，健康检查通过。' })
+}
+
+export function recoverInterruptedUpdate(root) {
+  const transaction = readJson(pendingFile(root))
+  if (transaction) {
+    restore(root, transaction, restartVersion, stopPublisher)
+    writeUpdateResult(root, { phase: 'error', message: '上次更新意外中断，已恢复到切换前的版本。' })
+  } else {
+    finishUpdate(root)
+    if (readJson(versionPath(root, 'update-result'))?.phase === 'running') {
+      writeUpdateResult(root, { phase: 'error', message: '上次更新在下载或准备阶段中断，请重新检测后再试。' })
+    }
+  }
+}
