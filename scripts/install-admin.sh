@@ -42,6 +42,10 @@ if runuser -u "$operator" -- test -w /run/docker.sock; then
   printf '%s\n' '服务账号仍可访问 rootful Docker，请撤销权限。' >&2
   exit 2
 fi
+if ! runuser -u "$operator" -- python3 -c 'import tarfile; assert hasattr(tarfile, "data_filter")'; then
+  printf '%s\n' '后台升级需要支持 tarfile.data_filter 的 Python 3，建议使用 Python 3.12+。' >&2
+  exit 2
+fi
 case "$port" in ''|*[!0-9]*) exit 2 ;; esac
 test "$port" -ge 1024 && test "$port" -le 65535
 

@@ -54,3 +54,5 @@ PRBEACON_ROOTLESS=1 DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock" \
 先构建管理 UI。测试使用临时目录、独立 Compose project、模拟 GitHub/GHCR/Access 发布源及本地测试签名，不需要生产凭据。覆盖实际代理源地址、3 次测试限流、证书替换、不匹配私钥拒绝、损坏签名拒绝、升级、失败回滚和会话/静态资源/SQLite 保留。CI 在临时 GitHub runner 中运行 `scripts/test-rootless-updates.sh`，不要在生产主机运行这个 runner 初始化脚本。
 
 本地验收不能替代部署后两真实网络、实际 Certbot lineage 和正式签名更新链路的复验。
+
+更新解包使用 Python 标准库 `tarfile` 的显式 `data` 过滤器，保留路径及文件类型白名单、签名和摘要校验，不关闭 `RestrictSUIDSGID`。服务安装前会检查安全过滤器是否可用。CI 在非 root、`NoNewPrivileges`、`RestrictSUIDSGID`、`PrivateTmp` 和只读系统目录下运行完整 Compose 更新回滚验收。

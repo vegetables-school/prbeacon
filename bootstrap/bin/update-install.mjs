@@ -53,7 +53,11 @@ function unpack(archive, destination) {
         (!prefixes.test(name) && !rootFiles.has(name)))) {
     throw new Error('版本包包含不允许的文件或链接。')
   }
-  command('tar', ['-xzf', archive, '--no-same-owner', '--no-same-permissions', '-C', destination])
+  // GNU tar's extraction can fail under systemd RestrictSUIDSGID (openat2).
+  // Keep that protection and use the standard data filter, never a trusted filter.
+  command('python3', ['-c',
+    'import sys, tarfile\nwith tarfile.open(sys.argv[1], "r:gz") as package:\n package.extractall(sys.argv[2], filter="data")',
+    archive, destination])
 }
 
 export async function withDeploymentLock(root, action) {

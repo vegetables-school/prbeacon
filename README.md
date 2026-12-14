@@ -31,7 +31,7 @@
 
 ## 部署服务器
 
-服务器需要 Node.js 22.13+、Docker Compose v2 和 Linux 的 `flock`。管理后台通过 SSH 隧道和 Cloudflare Access MFA 访问。服务使用独立目录，避免原有私有预览产物被公开。
+服务器需要 Node.js 22.13+、支持 `tarfile.data_filter` 的 Python 3（建议 3.12+）、Docker Compose v2 和 Linux 的 `flock`。管理后台通过 SSH 隧道和 Cloudflare Access MFA 访问。服务使用独立目录，避免原有私有预览产物被公开。
 
 ```sh
 sh scripts/package-server.sh /tmp/prbeacon-server.tar.gz
