@@ -1,12 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { cpSync, createWriteStream, mkdirSync, mkdtempSync, renameSync, rmSync, statfsSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash, createPublicKey, verify } from 'node:crypto'
+import { cpSync, createWriteStream, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statfsSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 import { replaceFile, stat } from './config.mjs'
 import { activeConfig, hasRunningVersionStack, restartVersion, serviceCommand } from './deployment.mjs'
+import { assertRootlessDocker, dockerRuntime } from './runtime.mjs'
 import { activeVersion, codeDirectory, imageName, readJson, releaseDirectory, validateVersion, versionPath } from './releases.mjs'
 
 const pendingFile = (root) => versionPath(root, 'pending-version')
@@ -34,7 +35,7 @@ export async function downloadAsset(source, asset, destination) {
 function command(executable, args) {
   const env = { ...process.env }
   delete env.PRBEACON_RELEASE_TOKEN
-  const result = spawnSync(executable, args, { env, encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 ** 2 })
+  const result = spawnSync(executable, executable === 'docker' ? dockerRuntime(args, env) : args, { env, encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 ** 2 })
   if (result.error || result.status !== 0) throw new Error(`${executable} ${args[0]} 执行失败。`)
   return result.stdout
 }
@@ -45,7 +46,7 @@ function unpack(archive, destination) {
   // Release packages contain only code and documentation, never links or deployment state.
   const prefixes = /^(bootstrap|docs|examples|preview|scripts)\//
   const rootFiles = new Set(['compose.yaml', 'compose.release.yaml', 'Caddyfile', 'Caddyfile.routes', 'Dockerfile', '.dockerignore',
-    '.env.example', 'requirements.txt', 'LICENSE', 'NOTICE', 'README.md', 'owners.example.json', 'prbeacon-version.json'])
+    '.env.example', 'requirements.txt', 'LICENSE', 'NOTICE', 'README.md', 'owners.example.json', 'repositories.example.json', 'prbeacon-version.json'])
   if (names.length !== entries.length || names.length > 4000 ||
       names.some((name, index) => !/^[-d]/.test(entries[index]) || !/^[A-Za-z0-9_./-]+$/.test(name) ||
         name.split('/').some((part) => part === '..' || part === '.') ||
@@ -76,8 +77,35 @@ export async function withDeploymentLock(root, action) {
   }
 }
 
-export async function stageRelease(root, source, candidate) {
+export function releaseSignaturePayload(repository, candidate) {
+  if (typeof repository !== 'string' || !/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repository) ||
+      !candidate.bundle || !candidate.image) throw new Error('发布签名元数据无效。')
+  const { tag, sha, bundle, image } = validateVersion(candidate)
+  for (const entry of [bundle, image]) {
+    if (!Number.isSafeInteger(entry.size) || entry.size <= 0 || !/^[a-f0-9]{64}$/.test(entry.digest)) {
+      throw new Error('发布签名元数据无效。')
+    }
+  }
+  return Buffer.from(JSON.stringify(['prbeacon-release-v1', repository.toLowerCase(), tag, sha,
+    bundle.size, bundle.digest, image.size, image.digest]))
+}
+
+async function verifyReleaseSignature(source, candidate, path, keyFile) {
+  if (!keyFile || !isAbsolute(keyFile)) throw new Error('请先在服务器配置更新签名公钥 PRBEACON_UPDATE_PUBLIC_KEY_FILE。')
+  if (candidate.signature?.size !== 64 || candidate.tag.startsWith('test-pr-')) {
+    throw new Error('此版本缺少受信任的正式版或预览版签名。')
+  }
+  const key = createPublicKey(readFileSync(keyFile))
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('更新签名公钥必须为 Ed25519。')
+  await downloadAsset(source, candidate.signature, path)
+  if (!verify(null, releaseSignaturePayload(source.repository, candidate), key, readFileSync(path))) {
+    throw new Error('版本签名无效，更新已拒绝。')
+  }
+}
+
+export async function stageRelease(root, source, candidate, keyFile = process.env.PRBEACON_UPDATE_PUBLIC_KEY_FILE) {
   validateVersion(candidate)
+  assertRootlessDocker()
   const releases = join(root, '.local', 'releases')
   mkdirSync(releases, { recursive: true, mode: 0o700 })
   const disk = statfsSync(releases)
@@ -89,6 +117,7 @@ export async function stageRelease(root, source, candidate) {
     const bundle = join(scratch, 'bundle.tar.gz')
     const image = join(scratch, 'publisher.tar.gz')
     const code = join(scratch, 'code')
+    await verifyReleaseSignature(source, candidate, join(scratch, 'release.sig'), keyFile)
     await downloadAsset(source, candidate.bundle, bundle)
     await downloadAsset(source, candidate.image, image)
     mkdirSync(code)

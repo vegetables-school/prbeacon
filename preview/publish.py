@@ -1,6 +1,7 @@
 """Publish a staged static preview ZIP. Bind to loopback behind the CI-only Caddy host."""
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from bisect import bisect_right
@@ -26,17 +28,17 @@ from pathlib import Path
 from preview.catalog import (
     finish_publication, get_preview, get_unverified_since, pending_publications, set_unverified_since, stage_publication,
 )
-from preview.oidc import AuthorizationError, GitHubOIDC, JWKS_URL, REPOSITORY_NAME, Repository, load_owners
+from preview.oidc import AuthorizationError, GitHubOIDC, JWKS_URL, REPOSITORY_NAME, Repository, load_repositories, repository_allowed
 from preview.rate_limits import QuotaExceeded, RateLimits, preview_page
-from preview.protocol import DIGEST_HEADER, PR, REPOSITORY_ID, SHA, UPLOAD, InvalidAlias, Publication
+from preview.protocol import ARTIFACT_HEADER, BUILD_HEADER, DIGEST_HEADER, PR, REPOSITORY_ID, SHA, UPLOAD, InvalidAlias, Publication
 from preview.storage import (
-    ARCHIVE_LIMIT, DAY, has_capacity, manage_preview, read_record, reap_releases, reap_staging,
+    ARCHIVE_LIMIT, DAY, EXTRACTED_LIMIT, has_capacity, manage_preview, read_record, reap_releases, reap_staging,
     remember_preview_host,
-    repository_lock, utc_string, write_record,
+    repository_lock, reserve_disk, utc_string, write_record,
 )
 
 MAX_ARCHIVE = ARCHIVE_LIMIT
-MAX_EXTRACTED = 300 * 1024**2
+MAX_EXTRACTED = EXTRACTED_LIMIT
 MAX_ENTRIES = 5000
 ARCHIVE_PATH = re.compile(rf"/incoming/({REPOSITORY_ID})/({PR})/({SHA})/({UPLOAD})\.zip")
 PUBLISH_PATH = re.compile(rf"/publish/({REPOSITORY_ID})")
@@ -113,9 +115,9 @@ def extract(archive, destination):
 def github_json(path):
     api = os.environ.get("PREVIEW_GITHUB_API", "https://api.github.com")
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "static-preview-publisher"}
-    if token := os.environ.get("PREVIEW_GITHUB_READ_TOKEN"):
-        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"{api}{path}", headers=headers)
+    if token := os.environ.get("PREVIEW_GITHUB_READ_TOKEN"):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
@@ -154,12 +156,52 @@ def verify_head(repository, pr, sha):
     return current
 
 
-def verify_reopen(repository_id, pr, sha, allowed_owners):
+def verify_artifact(repository, publication, pull):
+    if not publication.build:
+        raise PublicationError(HTTPStatus.FORBIDDEN, "GitHub build and artifact identity are required")
+    base = f"/repos/{repository.name}/actions/runs/{publication.build}"
+    run = github_json(base)
+    artifacts = github_json(base + "/artifacts?name=preview-site&per_page=2")
+    try:
+        head = pull["head"]
+        eligible = (
+            str(run["id"]) == publication.build
+            and str(run["repository"]["id"]) == repository.repository_id
+            and run["event"] == "pull_request" and run["status"] == "completed" and run["conclusion"] == "success"
+            and run["path"].partition("@")[0] in (".github/workflows/build-preview.yml", ".github/workflows/demo-build.yml")
+            and run["head_sha"] == publication.sha and run["head_branch"] == head["ref"]
+            and run["head_repository"]["id"] == head["repo"]["id"]
+        )
+        associations = run["pull_requests"]
+        if not associations:
+            owner = run["head_repository"]["owner"]["login"]
+            params = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head['ref']}", "per_page": 100})
+            pulls = github_json(f"/repos/{repository.name}/pulls?{params}")
+            if not isinstance(pulls, list) or len(pulls) >= 100:
+                raise ValueError("Unable to uniquely associate the build with a pull request")
+            associations = [row for row in pulls if row["head"]["sha"] == publication.sha
+                            and row["head"]["repo"]["id"] == head["repo"]["id"]]
+        eligible = eligible and len(associations) == 1 and str(associations[0]["number"]) == publication.pr
+        matches = artifacts["artifacts"]
+        unique = type(artifacts["total_count"]) is int and artifacts["total_count"] == 1 and len(matches) == 1
+        if unique:
+            entry = matches[0]
+            # The API response authenticates the exact ZIP bytes for this GitHub artifact ID.
+            unique = (str(entry["id"]) == publication.artifact and entry["name"] == "preview-site"
+                      and entry["expired"] is False and entry["digest"] == "sha256:" + publication.digest
+                      and type(entry["size_in_bytes"]) is int and 0 < entry["size_in_bytes"] <= MAX_ARCHIVE)
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise PublicationError(HTTPStatus.BAD_GATEWAY, "Unable to verify GitHub artifact metadata") from error
+    if not eligible or not unique:
+        raise PublicationError(HTTPStatus.FORBIDDEN, "Artifact is not the unique preview-site ZIP from the allowed build")
+
+
+def verify_reopen(repository_id, pr, sha, allowed_repositories):
     repo = github_json(f"/repositories/{repository_id}")
     try:
         name, owner, branch = repo["full_name"], str(repo["owner"]["id"]), repo["default_branch"]
         eligible = (str(repo["id"]) == repository_id and repo["private"] is False
-                    and owner in allowed_owners and re.fullmatch(REPOSITORY_NAME, name)
+                    and repository_allowed(allowed_repositories, repository_id, name, owner)
                     and isinstance(branch, str) and branch)
     except (KeyError, TypeError) as error:
         raise ValueError("无法读取 GitHub 仓库信息，请稍后重试。") from error
@@ -338,6 +380,10 @@ def publish(incoming, releases, repository, publication, *, base_domain=None):
                     writer.write(chunk)
             if checksum.hexdigest() != digest:
                 raise PublicationError(HTTPStatus.UNPROCESSABLE_ENTITY, "Archive checksum mismatch")
+            if current_pointer.is_symlink() and current_name.endswith(f"-{digest}") and current_name.startswith(f"{sha}-"):
+                verify_head(repository, pr, sha)
+                archive.unlink(missing_ok=True)
+                return repository_hostname(pr_root, repository, publication) or hostname
             site = pending / "site"
             site.mkdir()
             try:
@@ -379,8 +425,10 @@ def publish(incoming, releases, repository, publication, *, base_domain=None):
             return full_host or hostname
 
 
-def repository_cleanup_status(repository_id, allowed_owners, lookup):
+def repository_cleanup_status(repository_id, allowed_repositories, lookup):
     """Return a verified name or definitive loss of eligibility."""
+    if repository_id not in allowed_repositories:
+        return None, "repository-not-allowed"
     repo = lookup(f"/repositories/{repository_id}")
     if str(repo["id"]) != repository_id or type(repo["private"]) is not bool:
         raise ValueError("Unexpected GitHub repository metadata")
@@ -390,7 +438,7 @@ def repository_cleanup_status(repository_id, allowed_owners, lookup):
     name = repo["full_name"]
     if not re.fullmatch(REPOSITORY_ID, owner) or not re.fullmatch(REPOSITORY_NAME, name):
         raise ValueError("Unexpected GitHub repository metadata")
-    return (name, None) if owner in allowed_owners else (None, "repository-owner-not-allowed")
+    return (name, None) if repository_allowed(allowed_repositories, repository_id, name, owner) else (None, "repository-not-allowed")
 
 
 def active_release(pr):
@@ -463,7 +511,7 @@ def github_closed_dates(lookup, repository, repository_id, active, fallback_curs
     return closed
 
 
-def cleanup(incoming_root, releases_root, allowed_owners, lookup=None, fallback_cursors=None):
+def cleanup(incoming_root, releases_root, allowed_repositories, lookup=None, fallback_cursors=None):
     now = time.time()
     lookup = lookup or CleanupLookups()
     ids = {item.name for root in (incoming_root, releases_root) for item in root.iterdir()
@@ -484,7 +532,7 @@ def cleanup(incoming_root, releases_root, allowed_owners, lookup=None, fallback_
 
             unavailable = False
             try:
-                name, reason = repository_cleanup_status(repository_id, allowed_owners, lookup)
+                name, reason = repository_cleanup_status(repository_id, allowed_repositories, lookup)
             except GitHubRateLimited:
                 # A rate limit is not evidence of a repository losing eligibility.
                 continue
@@ -510,7 +558,7 @@ def cleanup(incoming_root, releases_root, allowed_owners, lookup=None, fallback_
             print(f"Preview cleanup failed for repository {repository_id}: {error}", file=sys.stderr)
 
 
-def scheduled_cleanup(incoming, releases, owners, maintenance):
+def scheduled_cleanup(incoming, releases, repositories, maintenance):
     lookup = CleanupLookups()
     fallback_cursors = {}
     while True:
@@ -518,7 +566,7 @@ def scheduled_cleanup(incoming, releases, owners, maintenance):
             time.sleep(MAINTENANCE_INTERVAL)
             continue
         try:
-            cleanup(incoming, releases, load_owners(owners), lookup, fallback_cursors)
+            cleanup(incoming, releases, load_repositories(repositories), lookup, fallback_cursors)
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f"Preview cleanup failed: {error}", file=sys.stderr)
         backoff = lookup.retry_at - time.time()
@@ -529,7 +577,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("incoming", type=Path)
     parser.add_argument("releases", type=Path)
-    parser.add_argument("owners", type=Path)
+    parser.add_argument("repositories", type=Path)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--manage", nargs=4, metavar=("ACTION", "REPOSITORY_ID", "PR", "EXPECTED_RELEASE"))
@@ -545,7 +593,7 @@ def main():
             parser.exit(1, "Preview update is in progress\n")
         try:
             manage_preview(args.incoming, args.releases, *args.manage, base_domain=os.environ.get("PREVIEW_BASE_DOMAIN"),
-                           verify_reopen=lambda repo, pr, sha: verify_reopen(repo, pr, sha, load_owners(args.owners)))
+                           verify_reopen=lambda repo, pr, sha: verify_reopen(repo, pr, sha, load_repositories(args.repositories)))
         except (ValueError, OSError, PublicationError, sqlite3.Error) as error:
             if args.manage_json:
                 message = str(error) if isinstance(error, ValueError) else (
@@ -565,9 +613,11 @@ def main():
             finish_publication(releases / repository_id / pr)
     quotas = RateLimits(args.incoming, policy)
     oidc = GitHubOIDC(
-        f"https://{os.environ['PREVIEW_UPLOAD_DOMAIN']}", load_owners(args.owners),
+        f"https://{os.environ['PREVIEW_UPLOAD_DOMAIN']}", load_repositories(args.repositories),
         os.environ.get("PREVIEW_OIDC_JWKS_URL", JWKS_URL),
     )
+
+    visit_slots = threading.BoundedSemaphore(4)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -575,9 +625,12 @@ def main():
                 self.reply(HTTPStatus.OK, "Ready")
                 return
             if self.path.split("?", 1)[0] == "/preview-limit":
-                target = preview_page(releases, self.headers.get("X-Preview-Directory", ""),
-                                      self.headers.get("X-Forwarded-Uri", ""))
+                if not visit_slots.acquire(blocking=False):
+                    self.reply(503, "Preview traffic is busy", retry_after=2)
+                    return
                 try:
+                    target = preview_page(releases, self.headers.get("X-Preview-Directory", ""),
+                                          self.headers.get("X-Forwarded-Uri", ""))
                     if target:
                         with quotas.visit(target, self.headers.get("X-Preview-Client", "")):
                             pass
@@ -587,6 +640,8 @@ def main():
                 except (ValueError, OSError, sqlite3.Error):
                     self.reply(503, "Preview rate limit unavailable")
                     return
+                finally:
+                    visit_slots.release()
                 self.reply(200, "Ready")
                 return
             status, message = HTTPStatus.OK, "Authorized"
@@ -600,16 +655,17 @@ def main():
                 if not path:
                     raise PublicationError(HTTPStatus.BAD_REQUEST, "Invalid upload path")
                 repository_id, pr, sha, upload = path.groups()
-                publication = Publication(pr, sha, upload, self.headers.get(DIGEST_HEADER))
+                publication = Publication(pr, sha, upload, self.headers.get(DIGEST_HEADER),
+                                          build=self.headers.get(BUILD_HEADER), artifact=self.headers.get(ARTIFACT_HEADER))
                 repository = oidc.authorize(self.headers.get("Authorization"), repository_id, "PUT", publication)
-                verify_head(repository, pr, sha)
+                verify_artifact(repository, publication, verify_head(repository, pr, sha))
                 incoming = args.incoming / repository_id
                 with repository_lock(incoming):
                     if not has_capacity(incoming, args.releases / repository_id, MAX_ARCHIVE):
                         raise PublicationError(HTTPStatus.INSUFFICIENT_STORAGE, "Repository storage quota exceeded")
                     if (incoming / ".authorizations" / upload / "put").exists():
                         raise PublicationError(HTTPStatus.CONFLICT, "Authorization already used; rerun the workflow")
-                    with quotas.upload(repository.owner_id):
+                    with reserve_disk(args.incoming, args.releases, MAX_ARCHIVE), quotas.upload(repository.owner_id):
                         consume_grant(incoming, repository_id, "PUT", publication)
             except QuotaExceeded as error:
                 self.reply(429, "GitHub owner upload quota exceeded", retry_after=error.retry_after)
@@ -619,6 +675,9 @@ def main():
             except ValueError:
                 status, message = HTTPStatus.BAD_REQUEST, "Invalid publication metadata"
             except (OSError, sqlite3.Error) as error:
+                if getattr(error, "errno", None) == errno.ENOSPC:
+                    self.reply(HTTPStatus.INSUFFICIENT_STORAGE, "Preview disk budget exceeded")
+                    return
                 self.log_error("Upload authorization failed: %s", error)
                 status, message = HTTPStatus.INTERNAL_SERVER_ERROR, "Upload authorization failed"
             self.reply(status, message)
@@ -638,7 +697,7 @@ def main():
                 if not 0 < size <= 2048:
                     raise PublicationError(HTTPStatus.BAD_REQUEST, "Invalid request length")
                 payload = json.loads(self.rfile.read(size))
-                if not isinstance(payload, dict) or set(payload) - {"alias"} != {"pr", "sha", "upload", "digest"}:
+                if not isinstance(payload, dict) or set(payload) - {"alias"} != {"pr", "sha", "upload", "digest", "build", "artifact"}:
                     raise ValueError("Invalid publication metadata")
                 publication = Publication(**payload)
                 repository = oidc.authorize(self.headers.get("Authorization"), repository_id, "POST", publication)
@@ -649,7 +708,12 @@ def main():
                     archive = incoming / publication.pr / publication.sha / f"{publication.upload}.zip"
                     if archive.is_file() and not has_capacity(incoming, releases, MAX_ARCHIVE + MAX_EXTRACTED):
                         raise PublicationError(HTTPStatus.INSUFFICIENT_STORAGE, "Repository storage quota exceeded")
-                    label = publish(incoming, releases, repository, publication, base_domain=base_domain)
+                    processing = incoming / ".authorizations" / publication.upload / "processing"
+                    if archive.is_file():
+                        with reserve_disk(args.incoming, args.releases, MAX_ARCHIVE + MAX_EXTRACTED, processing):
+                            label = publish(incoming, releases, repository, publication, base_domain=base_domain)
+                    else:
+                        label = publish(incoming, releases, repository, publication, base_domain=base_domain)
                     (incoming / ".authorizations" / publication.upload / "done").touch()
                 result["url"] = "https://" + (label if "." in label else f"{label}.{base_domain}")
             except (PublicationError, AuthorizationError) as error:
@@ -659,6 +723,9 @@ def main():
             except ValueError:
                 status, message = HTTPStatus.BAD_REQUEST, "Invalid publication metadata"
             except (OSError, sqlite3.Error) as error:
+                if getattr(error, "errno", None) == errno.ENOSPC:
+                    self.reply(HTTPStatus.INSUFFICIENT_STORAGE, "Preview disk budget exceeded")
+                    return
                 self.log_error("Publication failed: %s", error)
                 status, message = HTTPStatus.INTERNAL_SERVER_ERROR, "Publication failed"
             self.reply(status, message, **result)
@@ -679,7 +746,7 @@ def main():
             self.wfile.write(data)
 
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
-    threading.Thread(target=scheduled_cleanup, args=(args.incoming, args.releases, args.owners, maintenance), daemon=True).start()
+    threading.Thread(target=scheduled_cleanup, args=(args.incoming, args.releases, args.repositories, maintenance), daemon=True).start()
     server.serve_forever()
 
 

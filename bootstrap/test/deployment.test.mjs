@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -8,7 +8,7 @@ import test from 'node:test'
 import { panelConfig, readEnv } from '../bin/config.mjs'
 import { saveRenewalAccount } from '../bin/renewal.mjs'
 import { configureDns, dnsPlan, verifyPublicDns } from '../bin/managed-dns.mjs'
-import { resolveOwners } from '../bin/owners.mjs'
+import { resolveRepositories } from '../bin/repositories.mjs'
 import { activeConfig, runDeployment } from '../bin/deployment.mjs'
 
 const docker = String.raw`#!/usr/bin/env node
@@ -72,11 +72,11 @@ function fixture(t) {
   mkdirSync(incoming, { recursive: true })
   mkdirSync(published)
   writeFileSync(join(bin, 'docker'), docker, { mode: 0o755 })
-  writeFileSync(join(bin, 'flock'), '#!/bin/sh\nif [ "$1" = -w ]; then shift 3; else shift 4; fi\nexec "$@"\n', { mode: 0o755 })
+  writeFileSync(join(bin, 'flock'), '#!/bin/sh\nif [ "$1" = -w ]; then shift 2; else shift; fi\nif [ "$1" = -E ]; then shift 2; fi\nshift\nexec "$@"\n', { mode: 0o755 })
   process.env.PATH = `${bin}:${process.env.PATH}`
   process.env.TEST_TRACE = trace
   writeFileSync(trace, '')
-  writeFileSync(join(root, 'owners.json'), JSON.stringify([{ login: 'example', owner_id: 123 }]))
+  writeFileSync(join(root, 'repositories.json'), JSON.stringify([{ name: 'example/demo', repository_id: 42, owner_id: 123 }]))
   const draft = (viewer) => writeFileSync(join(root, '.env'), [
     'PREVIEW_BASE_DOMAIN=preview.example.test',
     'PREVIEW_UPLOAD_DOMAIN=upload.example.test',
@@ -86,6 +86,7 @@ function fixture(t) {
     execFileSync('openssl', ['req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '2', '-subj', '/CN=fixture',
       '-addext', `subjectAltName=${names.map((name) => `DNS:${name}`).join(',')}`,
       '-out', join(root, 'tls', 'fullchain.pem'), '-keyout', join(root, 'tls', 'privkey.pem')], { stdio: 'ignore' })
+    chmodSync(join(root, 'tls', 'privkey.pem'), 0o600)
   }
   draft('healthy')
   cert(['upload.example.test', '*.preview.example.test'])
@@ -163,12 +164,13 @@ test('initial automatic DNS setup stores credentials privately and makes no runt
   assert.match(runDeployment(setup.root, 'apply'), /健康检查通过/)
 })
 
-test('public preview uses one wildcard and does not store OAuth credentials', () => {
-  const env = panelConfig({ OAUTH2_PROXY_CLIENT_SECRET: 'previous' }, { previewDomain: 'example.test', clientSecret: 'ignored' })
+test('public preview preserves its loopback port and does not store OAuth credentials', () => {
+  const env = panelConfig({ OAUTH2_PROXY_CLIENT_SECRET: 'previous', PREVIEW_HTTPS_PUBLISH: '127.0.0.1:18443:8443' }, { previewDomain: 'example.test', clientSecret: 'ignored' })
   assert.equal(env.PREVIEW_UPLOAD_DOMAIN, 'upload.example.test')
   assert.equal(env.PREVIEW_BASE_DOMAIN, 'preview.example.test')
   assert.equal(env.PREVIEW_ROOT_DOMAIN, 'example.test')
   assert.equal(env.PREVIEW_PUBLIC_ROOT_DOMAIN, undefined)
+  assert.equal(env.PREVIEW_HTTPS_PUBLISH, '127.0.0.1:18443:8443')
   assert.equal(env.OAUTH2_PROXY_CLIENT_SECRET, undefined)
 })
 
@@ -176,18 +178,19 @@ test('requires the PR preview root even when a separate upload root is supplied'
   assert.throws(() => panelConfig({}, { domain: 'upload-zone.test', previewDomain: ' ' }), /请填写 PR 预览根域名/)
 })
 
-test('owner registration resolves a user or org and preserves the stored account ID', async (t) => {
-  const saved = { login: 'Example', owner_id: 12 }
+test('repository registration pins public repository and owner IDs', async (t) => {
+  const saved = { name: 'Example/demo', repository_id: 42, owner_id: 12 }
   const request = t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(url, 'https://api.github.com/users/new-org')
+    assert.equal(url, 'https://api.github.com/repos/example/another')
     assert.equal(options.headers.Authorization, undefined)
-    return new Response(JSON.stringify({ login: 'New-org', id: 13, type: 'Organization' }))
+    return Response.json({ full_name: 'Example/another', id: 43, owner: { id: 12 },
+      private: false, visibility: 'public', disabled: false })
   })
-  assert.deepEqual(await resolveOwners('Example\nnew-org\nexample', [saved]), [
-    saved, { login: 'New-org', owner_id: 13 },
+  assert.deepEqual(await resolveRepositories('Example/demo\nexample/another\nexample/demo', [saved]), [
+    saved, { name: 'Example/another', repository_id: 43, owner_id: 12 },
   ])
   assert.equal(request.mock.callCount(), 1)
-  await assert.rejects(resolveOwners('example/old', [saved]), /用户名或组织名/)
+  await assert.rejects(resolveRepositories('example', [saved]), /owner\/repo/)
 })
 
 test('public deployment does not reconfigure a legacy private deployment in place', (t) => {
@@ -258,4 +261,24 @@ test('managed DNS splits upload and wildcard records across configured zones', a
     ['CreateRecord', 'example.test', 'upload'],
     ['CreateRecord', 'sandbox.test', '*.preview'],
   ])
+})
+
+
+test('external renewal validates the complete certificate pair before touching the active snapshot', (t) => {
+  const setup = fixture(t)
+  runDeployment(setup.root, 'apply')
+  const previous = activeConfig(setup.root)
+  const chain = readFileSync(join(previous, 'tls/fullchain.pem'), 'utf8')
+  const key = readFileSync(join(previous, 'tls/privkey.pem'), 'utf8')
+  assert.throws(() => runDeployment(setup.root, 'sync-certificate', '{invalid'), /不是有效 JSON/)
+  assert.throws(() => runDeployment(setup.root, 'sync-certificate', JSON.stringify({ chain })), /输入无效/)
+  assert.throws(() => runDeployment(setup.root, 'sync-certificate', 'x'.repeat(128 * 1024 + 1)), /大小限制/)
+  setup.cert(['upload.example.test'])
+  assert.throws(() => runDeployment(setup.root, 'sync-certificate', JSON.stringify({
+    chain: readFileSync(join(setup.root, 'tls/fullchain.pem'), 'utf8'), key,
+  })))
+  assert.equal(activeConfig(setup.root), previous)
+  assert.equal(readFileSync(join(previous, 'tls/fullchain.pem'), 'utf8'), chain)
+  assert.equal(readFileSync(join(previous, 'tls/privkey.pem'), 'utf8'), key)
+  assert.deepEqual(setup.trace(), ['start:healthy'])
 })

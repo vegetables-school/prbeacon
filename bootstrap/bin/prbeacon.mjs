@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 
-import { readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import { certificateNames, hasConfig, importConfig, panelConfig, prepareCertificate, readEnv, stat, writePanelConfig } from './config.mjs'
-import { readOwners, resolveOwners } from './owners.mjs'
+import { certificateNames, hasConfig, importConfig, panelConfig, prepareCertificate, readEnv, replaceFile, writePanelConfig } from './config.mjs'
+import { readRepositories, resolveRepositories } from './repositories.mjs'
 import { checkout, run } from './runtime.mjs'
 import { codeDirectory } from './releases.mjs'
 
@@ -25,7 +24,6 @@ async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
     options: {
-      'admin-user': { type: 'string' },
       repository: { type: 'string' },
       bundle: { type: 'boolean' },
       now: { type: 'boolean' },
@@ -36,26 +34,26 @@ async function main() {
       'config-dir': { type: 'string' },
       'certbot-config': { type: 'string' },
       domain: { type: 'string' },
-      owners: { type: 'string' },
+      repositories: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   })
   if (values.help || !positionals.length) {
-    console.log('Usage: prbeacon admin [--admin-user USER] [--dir DIR] [--bundle] [--port 8941]')
+    console.log('Usage: prbeacon admin [--dir DIR] [--bundle] [--port 8941]')
     console.log('       prbeacon reset-restored-sessions [--dir DIR]')
-    console.log('       prbeacon recover-admin --admin-user USER [--dir DIR]')
     console.log('       prbeacon renew [--dir DIR] [--now]')
     console.log('       prbeacon init [--dir DIR] [--port 8941] [--service [--service-user USER]]')
     console.log('       prbeacon doctor [--dir DIR] [--port 8941]')
-    console.log(`       prbeacon init-public --repository OWNER/REPO [--dir ${defaultDirectory}] [--domain example.com] [--owners "user org"] [--config-dir DIR] [--certbot-config FILE]`)
-    console.log('PR_PREVIEW_ADMIN_USER and PR_PREVIEW_REPOSITORY can supply these options.')
+    console.log(`       prbeacon init-public --repository OWNER/REPO [--dir ${defaultDirectory}] [--domain example.com] [--repositories "owner/repo owner/other-repo"] [--config-dir DIR] [--certbot-config FILE]`)
+    console.log('       prbeacon stage-repositories --dir DIR --repositories "owner/repo owner/other-repo"')
+    console.log('PR_PREVIEW_REPOSITORY supplies the public deployment repository.')
     return
   }
   let [command] = positionals
-  if (positionals.length !== 1 || !['admin', 'init', 'init-public', 'doctor', 'renew', 'recover-admin', 'reset-restored-sessions'].includes(command)) {
+  if (positionals.length !== 1 || !['admin', 'init', 'init-public', 'doctor', 'renew', 'reset-restored-sessions', 'stage-repositories'].includes(command)) {
     throw new Error('Unknown command. Run prbeacon --help for usage.')
   }
-  if (command === 'init' && [values.repository, values.domain, values.owners, values['config-dir'], values['certbot-config']].some(Boolean)) {
+  if (command === 'init' && [values.repository, values.domain, values.repositories, values['config-dir'], values['certbot-config']].some(Boolean)) {
     if (values.service || values['service-user']) throw new Error('请分别初始化后台和公开发布。')
     command = 'init-public'
   }
@@ -71,30 +69,25 @@ async function main() {
     }
     return
   }
-  if (positionals[0] === 'reset-restored-sessions') {
-    if (!stat(join(directory, '.local', 'admin-identity', 'admin.sqlite'))) throw new Error('找不到已恢复的 Authy 数据库。')
-    const { openAdminAccounts } = await import('./admin-accounts.mjs')
-    const accounts = openAdminAccounts(directory)
-    try {
-      accounts.resetAfterRestore()
-      console.log('已清除备份中的会话、旧邀请和未完成绑定。')
-    } finally {
-      accounts.close()
+  if (command === 'stage-repositories') {
+    const { activeConfig } = await import('./deployment.mjs')
+    const active = activeConfig(directory) || directory
+    if (!hasConfig(active, 'owners.json') || hasConfig(active, 'repositories.json')) {
+      throw new Error('此命令仅用于首次迁移已有所属方配置，请在后台管理已启用的仓库白名单。')
     }
+    const repositories = await resolveRepositories(values.repositories)
+    const json = JSON.stringify(repositories, null, 2) + '\n'
+    replaceFile(join(directory, 'repositories.json'), json, 0o644)
+    if (active !== directory) replaceFile(join(active, 'repositories.json'), json, 0o644)
+    console.log('仓库白名单已准备，升级后生效。')
     return
   }
-  if (positionals[0] === 'recover-admin') {
-    if (!process.stdout.isTTY) throw new Error('请从受信任的服务器交互式控制台执行，恢复码只显示一次。')
-    const { openAdminAccounts } = await import('./admin-accounts.mjs')
-    if (!values['admin-user'] || !stat(join(directory, '.local', 'admin-identity', 'admin.sqlite'))) {
-      throw new Error('请指定现有 Authy 后台目录和所有者用户名。')
-    }
-    const accounts = openAdminAccounts(directory)
-    try {
-      console.log('一次性恢复码：' + accounts.consoleRecovery(values['admin-user']))
-    } finally {
-      accounts.close()
-    }
+  if (command === 'reset-restored-sessions') {
+    const port = Number(values.port)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('后台端口必须是 1024–65535。')
+    const { clearAccessSession } = await import('./admin-access-login.mjs')
+    clearAccessSession(directory, port)
+    console.log('已清除备份中的 Cloudflare Access 后台会话。')
     return
   }
   if (positionals[0] === 'renew') {
@@ -110,16 +103,10 @@ async function main() {
   }
   const certbotConfig = values['certbot-config'] && resolve(values['certbot-config'])
   if (positionals[0] === 'admin') {
-    const { readAdminAccess } = await import('./admin-access.mjs')
     const { serveAdmin } = await import('./admin.mjs')
     if (certbotConfig) throw new Error('请在管理后台的证书页面发起签发，无需 --certbot-config')
-    const allowedUser = values['admin-user'] ?? process.env.PR_PREVIEW_ADMIN_USER
-    const bundled = join(directory, 'bootstrap-admin.json')
-    const bundledClientId = values.bundle && stat(bundled) && JSON.parse(readFileSync(bundled, 'utf8')).clientId
-    const clientId = process.env.PR_PREVIEW_ADMIN_CLIENT_ID || bundledClientId || undefined
     serveAdmin({ directory, port: Number(values.port), bundle: values.bundle,
-      access: readAdminAccess(), certificateEmail: process.env.PR_PREVIEW_CERTIFICATE_EMAIL,
-      oauth: { clientId, allowedUser } })
+      certificateEmail: process.env.PR_PREVIEW_CERTIFICATE_EMAIL })
     return
   }
   const source = values['config-dir'] && resolve(values['config-dir'])
@@ -130,13 +117,13 @@ async function main() {
   checkout(directory, values.repository ?? process.env.PR_PREVIEW_REPOSITORY, process.env.PR_PREVIEW_GITHUB_TOKEN)
   importConfig(directory, source)
   let env = readEnv(directory)
-  const existingOwners = readOwners(directory)
+  const existingRepositories = readRepositories(directory)
   if (!hasConfig(directory, '.env')) env = panelConfig(env, { previewDomain: values.domain || prompt('PR preview base domain') })
-  if (!existingOwners.length || values.owners) {
-    const owners = await resolveOwners(values.owners || prompt('GitHub users or organizations', 'PR_PREVIEW_GITHUB_OWNERS'), existingOwners)
-    writePanelConfig(directory, env, owners)
+  if (!existingRepositories.length || values.repositories) {
+    const repositories = await resolveRepositories(values.repositories || prompt('Public GitHub repositories (owner/repo)', 'PR_PREVIEW_GITHUB_REPOSITORIES'), existingRepositories)
+    writePanelConfig(directory, env, repositories)
   } else if (!hasConfig(directory, '.env')) {
-    writePanelConfig(directory, env, existingOwners)
+    writePanelConfig(directory, env, existingRepositories)
   }
   const names = certificateNames(directory, env)
   console.log(`Point these DNS records to your server: ${names.join(', ')}`)

@@ -16,6 +16,7 @@ import Caddyfile.routes
 		header_up -Cookie
 		header_up -Authorization
 	}
+	log_append proxy_peer {remote_host}
 	log_append visit_host {http.request.host}
 	log_append visit_page {http.request.uri.path}
 	log_append visit_type {http.response.header.Content-Type}
@@ -79,6 +80,16 @@ https:// {
 			respond @named_release 404
 			import serve_preview {$PREVIEW_RELEASE_ROOT}/{re.legacy.2}/{re.legacy.1}/current
 		}
+	}
+	@edge_probe {
+		method HEAD
+		path /.well-known/prbeacon-edge
+		vars_regexp {host} ^prbeacon-edge-check[.][a-z0-9][a-z0-9-]{0,62}[.]{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$
+	}
+	handle @edge_probe {
+		header X-Prbeacon-Edge preview
+		header X-Prbeacon-Client-IP {client_ip}
+		respond 204
 	}
 	handle @repository_preview {
 		import serve_preview {$PREVIEW_RELEASE_ROOT}/.hosts/{http.request.host}/current

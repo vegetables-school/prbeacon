@@ -10,15 +10,14 @@ const emailFormat = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/
 const refreshInterval = 15 * 60 * 1000
 const retryInterval = 30 * 1000
 
-export function readAdminAccess(env = process.env) {
-  const host = env.PRBEACON_ADMIN_HOST
-  const team = env.PRBEACON_ACCESS_TEAM
-  const audience = env.PRBEACON_ACCESS_AUD
-  const email = env.PRBEACON_ACCESS_EMAIL?.trim().toLowerCase()
-  if (![host, team, audience, email].some(Boolean)) return undefined
+export function readAccessConfig(env) {
+  const host = env.PRBEACON_ACCESS_LOGIN_HOST
+  const team = env.PRBEACON_ACCESS_LOGIN_TEAM
+  const audience = env.PRBEACON_ACCESS_LOGIN_AUD
+  const email = env.PRBEACON_ACCESS_LOGIN_EMAIL?.trim().toLowerCase()
   if (!host || isIP(host) || !teamFormat.test(team ?? '') ||
       !audienceFormat.test(audience ?? '') || !emailFormat.test(email ?? '')) {
-    throw new Error('配置线上后台时必须设置管理域名、Cloudflare Access 团队域名、应用 AUD 和管理员邮箱。')
+    throw new Error('请配置 Cloudflare Access 登录域名、团队域名、应用 AUD 和所有者邮箱。')
   }
   return { host: hostname(host), issuer: `https://${team}`, audience, email }
 }
@@ -85,9 +84,4 @@ export function accessIdentityVerifier({ issuer, audience, email }, fetchKeys = 
       return undefined
     }
   }
-}
-
-export function accessVerifier(config, fetchKeys) {
-  const verifyIdentity = accessIdentityVerifier(config, fetchKeys)
-  return async (token) => (await verifyIdentity(token))?.subject
 }

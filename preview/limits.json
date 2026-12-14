@@ -1,5 +1,7 @@
 {
   "repositoryQuotaBytes": 5368709120,
+  "globalPreviewQuotaBytes": 21474836480,
+  "diskReserveBytes": 1073741824,
   "rateLimits": {
     "previewPerIpDay": 100,
     "previewPerPrHour": 0,

@@ -1,11 +1,11 @@
 # PRBeacon 腾讯云沙盒验收
 
-使用独立部署目录、测试根域名，以及指定 GitHub 所属方下的两个公开测试仓库。沙盒对外只需要 HTTPS 预览和上传入口。管理后台可复用同一台轻量服务器和已有 SSH 隧道，仅监听本机 8941。公开预览服务采用独立目录和独立产物数据。
+使用独立部署目录、测试根域名，以及两个分别登记的公开 GitHub 测试仓库。沙盒对外只需要 HTTPS 预览和上传入口。管理后台可复用同一台轻量服务器和已有 SSH 隧道，仅监听本机 8941。公开预览服务采用独立目录和独立产物数据。
 
 ## 启动和证书
 
 1. 解压服务器安装包，在沙盒目录运行 `node bootstrap/bin/prbeacon.mjs init`。使用独立的回环端口时追加 `--port`，并将 SSH 转发指向该端口。在后台完成首次管理身份验证，再运行 `node bootstrap/bin/prbeacon.mjs doctor` 检查安装和监听状态。
-2. 保存测试根域名及允许的 GitHub 用户或组织。按面板生成的 CAM 策略，为这个测试域名授权 DNSPod 操作。
+2. 保存测试根域名及允许发布的两个 GitHub 仓库（每个填写完整的 owner/repo）。按面板生成的 CAM 策略，为这个测试域名授权 DNSPod 操作。
 3. 点击 **配置解析并绑定证书**。预期创建或复用 `upload.example.net`、`*.preview.example.net`，签发通配证书。检查通过后应用配置。
 4. 使用 `sudo sh scripts/install-renewal.sh "$PWD" "$(id -un)" "$(command -v node)"` 安装续期定时器。
 

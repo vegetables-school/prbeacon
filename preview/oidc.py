@@ -1,4 +1,4 @@
-"""Authorize the publication workflow of a public repository under an allowed GitHub owner."""
+"""Authorize the publication workflow of a public repository on the GitHub repository allowlist."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ from preview.protocol import REPOSITORY_ID, RUN_ATTEMPT, RUN_ID
 
 ISSUER = "https://token.actions.githubusercontent.com"
 JWKS_URL = f"{ISSUER}/.well-known/jwks"
-OWNER_LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
-REPOSITORY_NAME = rf"{OWNER_LOGIN}/[A-Za-z0-9_.-]+"
+REPOSITORY_NAME = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}"
 PUBLISH_WORKFLOW = "publish-preview.yml"
 
 
@@ -34,26 +33,34 @@ class AuthorizationError(Exception):
         self.status = status
 
 
-def load_owners(path):
+def load_repositories(path):
     entries = json.loads(path.read_text())
-    if not isinstance(entries, list) or not entries:
-        raise ValueError("Expected a non-empty list of GitHub owners")
-    owners = set()
-    for owner in entries:
-        if (not isinstance(owner, dict) or owner.keys() != {"login", "owner_id"}
-                or not isinstance(owner["login"], str) or not re.fullmatch(OWNER_LOGIN, owner["login"])
-                or type(owner["owner_id"]) is not int or not re.fullmatch(REPOSITORY_ID, str(owner["owner_id"]))):
-            raise ValueError("Invalid GitHub owner")
-        owners.add(str(owner["owner_id"]))
-    if len(owners) != len(entries):
-        raise ValueError("Each GitHub owner must appear only once")
-    return owners
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
+        raise ValueError("Expected 1–50 allowed GitHub repositories")
+    repositories = {}
+    names = set()
+    for entry in entries:
+        if (not isinstance(entry, dict) or set(entry) != {"name", "repository_id", "owner_id"}
+                or not isinstance(entry["name"], str) or not re.fullmatch(REPOSITORY_NAME, entry["name"])
+                or any(type(entry[key]) is not int or not re.fullmatch(REPOSITORY_ID, str(entry[key]))
+                       for key in ("repository_id", "owner_id"))):
+            raise ValueError("Invalid allowed GitHub repository")
+        repository_id, owner_id, name = str(entry["repository_id"]), str(entry["owner_id"]), entry["name"].casefold()
+        if repository_id in repositories or name in names:
+            raise ValueError("Each GitHub repository may appear only once")
+        repositories[repository_id] = (name, owner_id)
+        names.add(name)
+    return repositories
+
+
+def repository_allowed(repositories, repository_id, name, owner_id):
+    return isinstance(name, str) and repositories.get(repository_id) == (name.casefold(), owner_id)
 
 
 class GitHubOIDC:
-    def __init__(self, origin, owners, jwks_url=JWKS_URL):
+    def __init__(self, origin, repositories, jwks_url=JWKS_URL):
         self.origin = origin
-        self.owners = owners
+        self.repositories = repositories
         self.keys = jwt.PyJWKClient(jwks_url, lifespan=60, timeout=5)
         self.key_lock = Lock()
 
@@ -92,7 +99,7 @@ class GitHubOIDC:
         ref = claims.get("ref")
         run_id, attempt = claims.get("run_id"), claims.get("run_attempt")
         if (
-            owner_id not in self.owners
+            not repository_allowed(self.repositories, repository_id, repository, owner_id)
             or claims.get("repository_visibility") != "public"
             or not re.fullmatch(REPOSITORY_ID, repository_id)
             or repository_id != requested_repository_id

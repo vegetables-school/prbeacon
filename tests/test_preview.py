@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from preview import catalog, publish, storage, upload
-from preview.oidc import Repository
+from preview.oidc import Repository, load_repositories
 from preview.protocol import InvalidAlias, Publication
 
 
@@ -117,20 +117,47 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([json.loads(row[0]) for row in history], [deleted])
         self.assertFalse((pr / ".preview.json").exists())
 
+    def test_repository_allowlist_rejects_legacy_and_duplicate_identities(self):
+        config = self.root / "repositories.json"
+        entry = {"name": self.repository, "repository_id": 101, "owner_id": 52}
+        config.write_text(json.dumps([entry]))
+        self.assertEqual(load_repositories(config), {"101": (self.repository, "52")})
+        for entries in ([{"login": "demo", "owner_id": 52}], [entry, {**entry, "repository_id": 102}],
+                        [entry, {**entry, "name": "demo/another"}]):
+            config.write_text(json.dumps(entries))
+            with self.assertRaises(ValueError):
+                load_repositories(config)
+
     def test_verify_reopen_checks_owner_visibility_and_current_head(self):
         repo = {"id": 101, "full_name": self.repository, "owner": {"id": 52}, "private": False, "default_branch": "main"}
         current = {"number": 42, "base": {"repo": repo}, "head": {"sha": self.sha}, "state": "open"}
         with patch.object(publish, "github_json", side_effect=[repo, current]):
-            self.assertEqual(publish.verify_reopen("101", "42", self.sha, {"52"}), self.repository)
+            self.assertEqual(publish.verify_reopen("101", "42", self.sha, {"101": (self.repository, "52")}), self.repository)
         for head in [{**current, "state": "closed"}, {**current, "head": {"sha": "c" * 40}}]:
             with patch.object(publish, "github_json", side_effect=[repo, head]), self.assertRaisesRegex(ValueError, "SHA"):
-                publish.verify_reopen("101", "42", self.sha, {"52"})
-        for record, owners in [(repo, {"53"}), ({**repo, "private": True}, {"52"})]:
+                publish.verify_reopen("101", "42", self.sha, {"101": (self.repository, "52")})
+        for record, owners in [(repo, {"101": (self.repository, "53")}), ({**repo, "private": True}, {"101": (self.repository, "52")})]:
             with patch.object(publish, "github_json", return_value=record), self.assertRaisesRegex(ValueError, "发布规则"):
                 publish.verify_reopen("101", "42", self.sha, owners)
 
 
 class StorageTests(unittest.TestCase):
+    def test_global_reservation_counts_other_repositories_and_preserves_disk_floor(self):
+        incoming, releases = self.create_cleanup_roots()
+        receipt = incoming / "101" / ".authorizations" / "1-1"
+        receipt.mkdir(parents=True)
+        free = storage.DISK_RESERVE + storage.ARCHIVE_LIMIT
+        with patch.object(storage.shutil, "disk_usage") as usage:
+            usage.return_value.free = free
+            with storage.reserve_disk(incoming, releases, storage.ARCHIVE_LIMIT):
+                (receipt / "put").touch()
+            with self.assertRaisesRegex(OSError, "Global preview storage budget"):
+                with storage.reserve_disk(incoming, releases, storage.ARCHIVE_LIMIT):
+                    self.fail("another repository took the already reserved space")
+            (receipt / "done").touch()
+            with storage.reserve_disk(incoming, releases, storage.ARCHIVE_LIMIT):
+                pass
+
     def test_quota_counts_staging_releases_and_pending_uploads(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -216,8 +243,8 @@ class StorageTests(unittest.TestCase):
             raise publish.GitHubRateLimited(now + 60)
 
         with patch.object(publish.time, "time", return_value=now):
-            publish.cleanup(incoming, root, {"52"}, lookup)
-            publish.cleanup(incoming, root, {"52"}, rate_limited)
+            publish.cleanup(incoming, root, {"101": ("demo/eligible", "52")}, lookup)
+            publish.cleanup(incoming, root, {"101": ("demo/eligible", "52")}, rate_limited)
         self.assertTrue((pr / "current").is_symlink())
         self.assertIsNone(catalog.get_unverified_since(pr.parent))
 
@@ -308,7 +335,7 @@ class StorageTests(unittest.TestCase):
         incoming, root = self.create_cleanup_roots()
         repositories = {
             "101": {"id": 101, "private": True},
-            "102": {"id": 102, "private": False, "owner": {"id": 99}, "full_name": "other/demo"},
+            "102": {"id": 102, "private": False, "owner": {"id": 52}, "full_name": "demo/unlisted"},
             "103": {"id": 103, "private": False, "owner": {"id": 52}, "full_name": "demo/eligible"},
         }
         for repo_id in repositories:
@@ -320,9 +347,9 @@ class StorageTests(unittest.TestCase):
             return repositories[path.rsplit("/", 1)[1]]
 
         with patch.object(publish.time, "time", return_value=now), patch.object(publish, "github_json", side_effect=lookup):
-            publish.cleanup(incoming, root, {"52"})
+            publish.cleanup(incoming, root, {"101": ("demo/private", "52"), "103": ("demo/eligible", "52")})
 
-        for repo_id, reason in [("101", "repository-private"), ("102", "repository-owner-not-allowed")]:
+        for repo_id, reason in [("101", "repository-private"), ("102", "repository-not-allowed")]:
             pr = root / repo_id / "42"
             self.assertFalse((pr / "current").is_symlink())
             record = catalog.get_preview(pr)
@@ -381,7 +408,7 @@ class StorageTests(unittest.TestCase):
         with patch.object(publish, "github_json") as lookup:
             def sweep(at):
                 with patch.object(publish.time, "time", return_value=at):
-                    publish.cleanup(incoming, root, {"52"})
+                    publish.cleanup(incoming, root, {"101": ("demo/eligible", "52")})
 
             lookup.side_effect = outage
             sweep(now)

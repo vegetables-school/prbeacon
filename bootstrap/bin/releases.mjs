@@ -1,7 +1,7 @@
-import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { replaceFile } from './config.mjs'
-import { registryPreview } from './registry-preview.mjs'
+import { formatRegistryCredentials, registryPreview } from './registry-preview.mjs'
 
 const shaPattern = /^[a-f0-9]{40}$/
 const formalTag = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/
@@ -53,16 +53,35 @@ function releaseRepository(value) {
 
 export function releaseSource(env = process.env) {
   const repository = env.PRBEACON_RELEASE_REPOSITORY
-  return repository ? { repository: releaseRepository(repository), token: env.PRBEACON_RELEASE_TOKEN } : null
+  if (!repository) return null
+  const username = env.PRBEACON_GHCR_USERNAME?.trim()
+  const tokenFile = env.PRBEACON_GHCR_TOKEN_FILE?.trim()
+  return {
+    repository: releaseRepository(repository),
+    token: env.PRBEACON_RELEASE_TOKEN,
+    ...(username || tokenFile ? { ghcr: { username, tokenFile } } : {}),
+  }
 }
 
 export function configuredReleaseSource(root, env = process.env) {
   const fallback = releaseSource(env)
   const saved = readJson(versionPath(root, 'update-source'))
-  if (!saved) return fallback
-  const repository = releaseRepository(saved.repository)
-  const token = fallback?.repository.toLowerCase() === repository.toLowerCase() ? fallback.token : undefined
-  return { repository, token }
+  const repository = saved ? releaseRepository(saved.repository) : fallback?.repository
+  if (!repository) return null
+  const defaults = fallback?.repository.toLowerCase() === repository.toLowerCase() ? fallback : { token: undefined }
+  const tokenFile = managedRegistryPath(root, repository)
+  return { ...defaults, repository, ...(existsSync(tokenFile) ? { ghcr: { managed: true, tokenFile } } : {}) }
+}
+
+function managedRegistryPath(root, repository) {
+  const name = releaseRepository(repository).toLowerCase().replace('/', '@')
+  return join(root, '.local', 'ghcr-' + name + '.credentials')
+}
+
+export function saveRegistryCredentials(root, repository, username, token) {
+  const content = formatRegistryCredentials(username, token)
+  mkdirSync(join(root, '.local'), { recursive: true, mode: 0o700 })
+  replaceFile(managedRegistryPath(root, repository), content, 0o600)
 }
 
 export function saveReleaseSource(root, value) {
@@ -95,7 +114,7 @@ function compareStable(current, tag) {
 export function githubReleases(source, { request = fetch, arch = process.arch } = {}) {
   const endpoint = `https://api.github.com/repos/${source.repository}`
   const binaryArch = { x64: 'amd64', arm64: 'arm64' }[arch]
-  const preview = registryPreview(source.repository, request)
+  const preview = registryPreview(source.repository, request, source.ghcr)
   const github = (path, accept = 'application/vnd.github+json', timeout = 15000) =>
     request(endpoint + path, {
       headers: { Accept: accept, ...(source.token ? { Authorization: `Bearer ${source.token}` } : {}) },
@@ -135,9 +154,10 @@ export function githubReleases(source, { request = fetch, arch = process.arch } 
     const bundle = releaseAsset(release.assets, 'prbeacon-server.tar.gz', 32 * 1024 ** 2)
     const image = releaseAsset(release.assets, `prbeacon-publisher-linux-${binaryArch}.tar.gz`, 512 * 1024 ** 2)
     if (!bundle || !image) return null
+    const signature = releaseAsset(release.assets, 'prbeacon-release.sig', 64)
     const commit = await json('/commits/' + tag)
     return {
-      tag, sha: commit.sha, bundle, image, publishedAt: release.published_at,
+      tag, sha: commit.sha, bundle, image, signature, publishedAt: release.published_at,
       message: String(commit.commit?.message ?? '').slice(0, 3000), notes: String(release.body ?? '').slice(0, 6000),
     }
   }
@@ -202,7 +222,7 @@ export function githubReleases(source, { request = fetch, arch = process.arch } 
   }
 
   return {
-    latest, testBuilds,
+    repository: source.repository, latest, testBuilds,
     asset: (asset) => asset.registry ? preview.asset(asset)
       : github('/releases/assets/' + asset.id, 'application/octet-stream', 10 * 60 * 1000),
   }

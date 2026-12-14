@@ -14,6 +14,7 @@ __pycache__/
 
 /projects.json
 owners.json
+repositories.json
 /.venv/
 
 /examples/vite-vue-demo/node_modules/

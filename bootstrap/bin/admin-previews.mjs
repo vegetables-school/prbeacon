@@ -301,7 +301,7 @@ export function managePreview(directory, { operation, repositoryId, pr, release 
   const active = activeConfig(directory)
   if (!active) throw new Error('预览服务尚未启动。')
   const output = serviceCommand(directory, active, ['exec', '-T', 'publisher', 'python3', '-m', 'preview.publish',
-    '/srv/preview/incoming', '/srv/preview/published', '/run/config/owners.json',
+    '/srv/preview/incoming', '/srv/preview/published', '/run/config/repositories.json',
     '--manage-json', '--manage', operation, repositoryId, pr, release])
   const result = JSON.parse(output)
   if (result.ok !== true) throw new Error(result.error || '预览操作失败，请稍后重试。')

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
+import { assertRootlessDocker } from './runtime.mjs'
 import { activeVersion, codeDirectory, configuredReleaseSource, githubReleases, releaseSource, runningVersion } from './releases.mjs'
 import { activateRelease, recoverInterruptedUpdate, stageRelease, withDeploymentLock, writeUpdateResult } from './update-install.mjs'
 
@@ -14,8 +15,10 @@ const args = process.argv.slice(2)
 const { values } = parseArgs({
   args,
   options: { dir: { type: 'string', default: '/opt/prbeacon' }, port: { type: 'string', default: '8941' },
-    bundle: { type: 'boolean' }, 'admin-user': { type: 'string' } },
+    bundle: { type: 'boolean' }, rootless: { type: 'boolean' } },
 })
+if (values.rootless || (process.platform === 'linux' && values.bundle)) process.env.PRBEACON_ROOTLESS = '1'
+assertRootlessDocker()
 const root = resolve(values.dir)
 const port = Number(values.port)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('后台端口必须是 1024–65535。')
@@ -60,9 +63,9 @@ function healthy(pid, sha) {
 
 async function startAdmin(code, version) {
   if (shutdown) throw new Error('管理服务正在停止。')
-  const started = fork(join(code, 'bootstrap/bin/prbeacon.mjs'), ['admin', '--dir', root, '--port', String(port), ...(values.bundle ? ['--bundle'] : []),
-    ...(values['admin-user'] ? ['--admin-user', values['admin-user']] : [])], {
-    env: { ...process.env, PRBEACON_SUPERVISED: '1', PRBEACON_DYNAMIC_UPDATE_SOURCE: '1' },
+  const args = ['admin', '--dir', root, '--port', String(port), ...(values.bundle ? ['--bundle'] : [])]
+  const started = fork(join(code, 'bootstrap/bin/prbeacon.mjs'), args, {
+    env: { ...process.env, PRBEACON_SUPERVISED: '1', PRBEACON_DYNAMIC_UPDATE_SOURCE: '1', PRBEACON_SIGNED_UPDATES: '1' },
     stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
   })
   child = started

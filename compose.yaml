@@ -3,7 +3,7 @@ services:
     image: caddy:2.11.9-alpine
     user: '${PREVIEW_CADDY_UID:-0}:${PREVIEW_CADDY_GID:-0}'
     ports:
-      - '${PREVIEW_HTTPS_PUBLISH:-443:8443}'
+      - '${PREVIEW_HTTPS_PUBLISH:-127.0.0.1:443:8443}'
     environment:
       PREVIEW_HTTPS_PORT: 8443
       XDG_CONFIG_HOME: /tmp/caddy-config
@@ -38,6 +38,7 @@ services:
     pids_limit: 64
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
+    read_only: true
     tmpfs: ['/tmp:size=16m,mode=1777']
     healthcheck:
       test:
@@ -83,11 +84,16 @@ services:
       PREVIEW_BASE_DOMAIN: ${PREVIEW_BASE_DOMAIN:-}
       PREVIEW_UPLOAD_DOMAIN: ${PREVIEW_UPLOAD_DOMAIN:?Set the upload domain}
       PREVIEW_REPOSITORY_ROOT: ${PREVIEW_REPOSITORY_ROOT:-invalid.invalid}
-      PREVIEW_DOMAIN_SOCKET: /run/domain-provisioning/provision.sock
+      PREVIEW_DOMAIN_SOCKET: ${PREVIEW_DOMAIN_SOCKET-/run/domain-provisioning/provision.sock}
       PREVIEW_GITHUB_READ_TOKEN: ${PREVIEW_GITHUB_READ_TOKEN:-}
-    command: ['/srv/preview/incoming', '/srv/preview/published', '/run/config/owners.json', '--bind', '0.0.0.0']
+    command: ['/srv/preview/incoming', '/srv/preview/published', '/run/config/repositories.json', '--bind', '0.0.0.0']
     volumes:
-      - ${PREVIEW_CONFIG_DIR:-.}/owners.json:/run/config/owners.json:ro
+      - type: bind
+        source: ${PREVIEW_CONFIG_DIR:-.}/repositories.json
+        target: /run/config/repositories.json
+        read_only: true
+        bind:
+          create_host_path: false
       - ./state/public-incoming:/srv/preview/incoming
       - ./state/public:/srv/preview/published
       - ./state/domain-provisioning:/run/domain-provisioning:ro

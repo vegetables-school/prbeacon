@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -29,7 +30,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from preview.catalog import get_preview
 from preview.oidc import ISSUER, PUBLISH_WORKFLOW, Repository
-from preview.protocol import DIGEST_HEADER, Publication
+from preview.protocol import ARTIFACT_HEADER, BUILD_HEADER, DIGEST_HEADER, Publication
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -56,13 +57,18 @@ class PreviewIsolation(unittest.TestCase):
         self.host = "localhost"
         self.domain = f"{self.host}:{self.port}"
         self.origin = f"https://{self.domain}"
-        catalog = self.temp / "owners.json"
-        catalog.write_text(json.dumps([{"login": "example-org", "owner_id": 77}]))
+        catalog = self.temp / "repositories.json"
         self.projects = {
             "cherry": Repository("example-org/cherry-markdown", "101", "77", "dev"),
             "design": Repository("example-org/tdesign", "102", "77", "main"),
         }
+        catalog.write_text(json.dumps([
+            {"name": repo.name, "repository_id": int(repo.repository_id), "owner_id": int(repo.owner_id)}
+            for repo in self.projects.values()
+        ]))
         self.repository_overrides = {}
+        self.artifacts = {}
+        self.duplicates = False
         self.head_sha = SHA
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         jwk = RSAAlgorithm.to_jwk(self.key.public_key(), as_dict=True)
@@ -193,10 +199,38 @@ class PreviewIsolation(unittest.TestCase):
                             **test.repository_overrides}
                     data = {"number": pr, "state": "open", "head": {"sha": test.head_sha, "ref": "topic", "repo": {"id": 7}},
                             "base": {"repo": repo}, "user": {"login": "fixture-pr-author"}} if pr else repo
+                elif (match := re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/runs/([0-9]+)(/artifacts)?", url.path)):
+                    repository, build, listing = match.groups()
+                    entry = test.artifacts.get((repository, build))
+                    project = next((item for item in test.projects.values() if item.name == repository), None)
+                    if not entry or not project:
+                        status = 404
+                    elif listing:
+                        items = [entry["metadata"]]
+                        if test.duplicates:
+                            items.append({**entry["metadata"], "id": 999999})
+                        data = {"total_count": len(items), "artifacts": items}
+                    else:
+                        data = {"id": int(build), "repository": {"id": int(project.repository_id)},
+                                "event": "pull_request", "status": "completed", "conclusion": "success",
+                                "path": ".github/workflows/build-preview.yml", "head_sha": test.head_sha,
+                                "head_branch": "topic", "head_repository": {"id": 7},
+                                "pull_requests": [{"number": int(entry["pr"])}]}
+                elif (match := re.fullmatch(r"/repos/([^/]+/[^/]+)/actions/artifacts/([0-9]+)/zip", url.path)):
+                    repo, artifact = match.groups()
+                    archive = next((row["bytes"] for (name, _), row in test.artifacts.items()
+                                    if repo == name and str(row["metadata"]["id"]) == artifact), None)
+                    if archive is not None:
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(archive)))
+                        self.end_headers()
+                        self.wfile.write(archive)
+                        return
+                    status = 404
                 elif url.path.startswith("/oidc/") and self.headers.get("Authorization") == "Bearer fixture-runner":
                     query = parse_qs(url.query)
                     audience, = query.get("audience", [""])
-                    if query.get("runner") != ["fixture"] or not audience.startswith(test.origin + "/preview/v1/"):
+                    if query.get("runner") != ["fixture"] or not audience.startswith(test.origin + "/preview/v2/"):
                         status = 400
                     else:
                         data = {"value": test.token(url.path.split("/")[-1], aud=audience)}
@@ -228,9 +262,17 @@ class PreviewIsolation(unittest.TestCase):
             (source / "index.html").write_text(f"<h1>{slug} PR #1</h1>")
             (source / "asset.js").write_text(f"console.log('{slug}')")
         repo = self.projects[slug]
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for file in source.rglob("*"):
+                if file.is_file():
+                    archive.write(file, file.relative_to(source))
+        body = buffer.getvalue()
+        build = str(100 + len(self.artifacts))
+        self.register_artifact(repo.name, build, str(int(build) + 1000), "1", hashlib.sha256(body).hexdigest(), body)
         event = self.temp / f"{slug}.json"
         event.write_text(json.dumps({"workflow_run": {
-            "event": "pull_request", "conclusion": "success", "head_sha": SHA, "head_branch": "topic",
+            "id": int(build), "event": "pull_request", "conclusion": "success", "head_sha": SHA, "head_branch": "topic",
             "head_repository": {"id": 7}, "pull_requests": [{"number": 1}],
         }}))
         output = self.temp / f"{slug}.out"
@@ -248,7 +290,7 @@ class PreviewIsolation(unittest.TestCase):
             env.update({"NODE_EXTRA_CA_CERTS": self.client_env["SSL_CERT_FILE"], "INPUT_DIRECTORY": str(source),
                         "INPUT_UPLOAD-URL": self.origin, "INPUT_GITHUB-TOKEN": env["GH_TOKEN"], "INPUT_ALIAS": alias or ""})
         else:
-            cmd = [sys.executable, "-B", "-c", client, "preview.upload", str(source)]
+            cmd = [sys.executable, "-B", "-c", client, "preview.upload"]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr + (self.temp / "caddy.log").read_text())
         url = f"https://{self.preview_host(slug, alias or 'pr-1')}:{self.port}"
@@ -272,18 +314,33 @@ class PreviewIsolation(unittest.TestCase):
         finally:
             conn.close()
 
+    def register_artifact(self, name, build, artifact, pr, digest, body=b""):
+        self.artifacts[(name, build)] = {
+            "pr": pr, "bytes": body, "metadata": {"id": int(artifact), "name": "preview-site", "expired": False,
+                                                  "size_in_bytes": max(1, len(body)), "digest": "sha256:" + digest},
+        }
+
+    def provenance(self, publication):
+        return publication if publication.build else replace(publication, build="500" + publication.pr, artifact="600" + publication.pr)
+
     def grant(self, slug, method, publication, target_id=None, **claims):
         target_id = target_id or self.projects[slug].repository_id
+        publication = self.provenance(publication)
+        name = self.projects[slug].name
+        if (name, publication.build) not in self.artifacts:
+            self.register_artifact(name, publication.build, publication.artifact, publication.pr, publication.digest)
         audience = publication.audience(self.origin, method, str(target_id))
         return self.token(slug, **{"aud": audience, **claims})
 
     def put(self, repository_id, publication, token, body=b"", **headers):
+        publication = self.provenance(publication)
         path = f"/incoming/{repository_id}/{publication.pr}/{publication.sha}/{publication.upload}.zip"
-        return self.request("PUT", path, token, {DIGEST_HEADER: publication.digest, **headers}, body=body)[0]
+        return self.request("PUT", path, token, {DIGEST_HEADER: publication.digest, BUILD_HEADER: publication.build,
+                                ARTIFACT_HEADER: publication.artifact, **headers}, body=body)[0]
 
     def post(self, repository_id, publication, token):
         return self.request("POST", f"/publish/{repository_id}", token,
-                            body=json.dumps(asdict(publication)).encode())[0]
+                            body=json.dumps(asdict(self.provenance(publication))).encode())[0]
 
     def test_caddy_bounds_simultaneous_writes_without_blocking_health(self):
         ready = threading.Semaphore(0)
@@ -366,15 +423,23 @@ class PreviewIsolation(unittest.TestCase):
         self.assertIn(self.put("101", publication, grant, body), (200, 201))
 
     def test_trusted_proxy_separates_viewers_for_the_preview_quota(self):
-        self.rate_policy.write_text(json.dumps({"previewPerIpDay": 1}))
+        self.rate_policy.write_text(json.dumps({"previewPerIpDay": 3}))
         self.action("cherry")
         self.stop(self.caddy)
         self.start_caddy({**self.caddy_env, "PREVIEW_CADDY_TRUSTED_PROXIES": "trusted_proxies static 127.0.0.1/32"})
         host = self.preview_host("cherry")
         get = lambda ip: self.request("GET", "/", hostname=host, extra={"CF-Connecting-IP": ip})[0]
-        self.assertEqual(get("203.0.113.9"), 200)
-        self.assertEqual(get("203.0.113.10"), 200)
+        for _ in range(3):
+            self.assertEqual(get("203.0.113.9"), 200)
         self.assertEqual(get("203.0.113.9"), 429)
+        self.assertEqual(get("203.0.113.10"), 200)
+        # Other forwarding headers cannot override Cloudflare's verified address.
+        self.assertEqual(self.request("GET", "/", hostname=host, extra={
+            "CF-Connecting-IP": "203.0.113.9", "X-Forwarded-For": "203.0.113.88",
+            "X-Real-IP": "203.0.113.89", "X-Preview-Client": "203.0.113.90"})[0], 429)
+        self.assertEqual(self.request("GET", "/asset.js", hostname=host,
+                                     extra={"CF-Connecting-IP": "203.0.113.9"})[0], 200)
+        self.action("design")
 
     def test_full_repository_rejects_upload_without_affecting_peer(self):
         cherry_id = self.projects["cherry"].repository_id
@@ -448,6 +513,7 @@ class PreviewIsolation(unittest.TestCase):
                 self.assertEqual(ready.status, 200)
         self.assertEqual(self.request("GET", "/healthz")[0], 404)
         cherry, design = self.projects
+        self.projects["unlisted"] = Repository("example-org/other-repository", "103", "77", "main")
         for slug in (cherry, design):
             self.action(slug)
 
@@ -469,6 +535,9 @@ class PreviewIsolation(unittest.TestCase):
                 self.assertEqual(self.request("GET", "/", hostname=host, extra={"Service-Worker": "script"})[0], 403)
 
         cherry_id, design_id = self.projects[cherry].repository_id, self.projects[design].repository_id
+        self.assertEqual(self.put("103", publication, self.grant("unlisted", "PUT", publication)), 403)
+        self.assertEqual(self.post("103", publication, self.grant("unlisted", "POST", publication)), 403)
+        self.assertFalse((self.incoming / "103").exists())
         signed = self.grant(cherry, "PUT", publication)
         self.assertEqual(self.put(cherry_id, publication, None), 401)
         self.assertEqual(self.request("GET", "/authorize")[0], 404)
@@ -536,7 +605,7 @@ class PreviewIsolation(unittest.TestCase):
             self.assertIn(self.put("101", publication, self.grant("cherry", "PUT", publication, **claims), body),
                           (200, 201))
             return self.request("POST", "/publish/101", self.grant("cherry", "POST", signed, **claims),
-                                body=json.dumps(asdict(publication)).encode())
+                                body=json.dumps(asdict(self.provenance(publication))).encode())
 
         for pr, attempt, name in (("2", 2, alias), ("1", 3, "changed")):
             status, _ = publish_again(pr, attempt, name)
@@ -584,7 +653,7 @@ class PreviewIsolation(unittest.TestCase):
                           (200, 201))
             status, result = self.request("POST", f"/publish/{repository.repository_id}",
                                           self.grant(slug, "POST", publication, **claims),
-                                          body=json.dumps(asdict(publication)).encode())
+                                          body=json.dumps(asdict(self.provenance(publication))).encode())
             self.assertEqual(status, 200, result)
             return urlsplit(json.loads(result)["url"]).hostname
 
@@ -609,11 +678,32 @@ class PreviewIsolation(unittest.TestCase):
         self.assertEqual(self.request("GET", "/", hostname=hostname), (200, "historical"))
         self.assertIn(self.put("101", publication, self.grant("cherry", "PUT", publication), body), (200, 201))
         status, result = self.request("POST", "/publish/101", self.grant("cherry", "POST", publication),
-                                      body=json.dumps(asdict(publication)).encode())
+                                      body=json.dumps(asdict(self.provenance(publication))).encode())
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(result)["url"], f"https://{hostname}:{self.port}")
         self.assertEqual(self.request("GET", "/", hostname=hostname), (200, "<h1>Authorized artifact</h1>"))
         self.assertEqual(self.request("GET", "/", hostname=self.preview_host("cherry"))[0], 404)
+
+    def test_only_unique_github_artifact_is_authorized(self):
+        publication, body = self.publication()
+        publication = self.provenance(publication)
+        repo = self.projects["cherry"]
+        token = self.grant("cherry", "PUT", publication)
+        self.duplicates = True
+        self.assertEqual(self.put(repo.repository_id, publication, token, body), 403)
+        self.duplicates = False
+        wrong_id = replace(publication, artifact="999")
+        self.assertEqual(self.put(repo.repository_id, wrong_id, self.grant("cherry", "PUT", wrong_id), body), 403)
+        wrong_digest = replace(publication, digest="f" * 64)
+        self.assertEqual(self.put(repo.repository_id, wrong_digest, self.grant("cherry", "PUT", wrong_digest), body), 403)
+        self.assertIn(self.put(repo.repository_id, publication, token, body), (200, 201))
+        self.assertEqual(self.post(repo.repository_id, publication, self.grant("cherry", "POST", publication)), 200)
+        rerun = replace(publication, upload=f"{RUN_ID}-2")
+        self.assertIn(self.put(repo.repository_id, rerun, self.grant("cherry", "PUT", rerun, run_attempt="2"), body), (200, 201))
+        self.assertEqual(self.post(repo.repository_id, rerun, self.grant("cherry", "POST", rerun, run_attempt="2")), 200)
+        path = self.published / repo.repository_id / publication.pr
+        self.assertEqual(len([entry for entry in path.iterdir() if entry.is_dir() and not entry.is_symlink()
+                             and not entry.name.startswith(".")]), 1)
 
     def test_artifact_bytes_must_match_bound_checksum(self):
         slug = next(iter(self.projects))
@@ -630,7 +720,8 @@ class PreviewIsolation(unittest.TestCase):
         repository = self.projects[slug]
         publication, body = self.publication()
         put = self.grant(slug, "PUT", publication)
-        for metadata in ({"private": True}, {"owner": {"id": 999}}, {"id": 102}, {"default_branch": "main"}):
+        for metadata in ({"private": True}, {"owner": {"id": 999}}, {"id": 102},
+                         {"full_name": "example-org/renamed"}, {"default_branch": "main"}):
             with self.subTest(metadata=metadata):
                 self.repository_overrides = metadata
                 self.assertEqual(self.put(repository.repository_id, publication, put, body), 403)

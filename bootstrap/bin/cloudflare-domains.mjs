@@ -8,10 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { hostname, readEnv, replaceFile, stat, validateCertificate } from './config.mjs'
 import { activeConfig, serviceCommand } from './deployment.mjs'
+import { readRepositories, repositoryAllowed, repositoryName } from './repositories.mjs'
 
 const exec = promisify(execFile)
 const repositoryId = /^[1-9]\d{0,19}$/
-const repositoryName = /^[a-z\d-]{1,39}\/[a-z\d_.-]{1,100}$/i
 const zoneId = /^[a-f\d]{32}$/
 const tokenPattern = /^[A-Za-z0-9_-]{20,256}$/
 const tunnelIdPattern = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
@@ -21,6 +21,24 @@ const bundles = (root) => join(root, 'state', 'repository-tls')
 const socketDir = (root) => join(root, 'state', 'domain-provisioning')
 const enabled = (root) => join(socketDir(root), 'enabled')
 const lineageRoot = '/etc/letsencrypt/live'
+const maximumProvisions = 8
+
+export async function verifyProvisionRepository(id, name, repositories, token, request = fetch) {
+  if (!repositoryId.test(id) || !repositoryName.test(name) ||
+      !repositories.some((repo) => String(repo.repository_id) === id && repo.name.toLowerCase() === name.toLowerCase())) return false
+  const response = await request(`https://api.github.com/repositories/${id}`, {
+    headers: { Accept: 'application/vnd.github+json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    redirect: 'error',
+    signal: AbortSignal.timeout(8000),
+  })
+  if (response.status === 404 || response.status === 451) return false
+  if (!response.ok) throw new Error(`无法核实 GitHub 仓库（HTTP ${response.status}）。`)
+  const repo = await response.json()
+  return Boolean(Number.isSafeInteger(repo?.id) && String(repo.id) === id &&
+    typeof repo.full_name === 'string' && repo.full_name.toLowerCase() === name.toLowerCase() &&
+    repo.private === false && repo.visibility === 'public' && repo.disabled === false &&
+    repositoryAllowed(repositories, repo.id, repo.full_name, repo.owner?.id))
+}
 
 function tokenAt(root) {
   const info = stat(credentials(root))
@@ -51,6 +69,7 @@ export async function saveCloudflare(root, { token = '', zone = '', terms }) {
   const domain = hostname(readEnv(config).PREVIEW_BASE_DOMAIN.replace(/^preview\./, ''))
   const saved = savedSettings(root)
   const tunnel = tunnelTarget()
+  if (process.env.PRBEACON_ROOTLESS === '1' && !tunnel) throw new Error('Rootless 仓库域名要求使用 Cloudflare Tunnel。')
   if (!tunnel && saved.root !== domain && terms !== 'yes') throw new Error('请确认 Let’s Encrypt 服务条款。')
   if (zone && !zoneId.test(zone)) throw new Error('Cloudflare Zone ID 应为 32 位小写十六进制字符。')
   if (token && !tokenPattern.test(token)) throw new Error('Cloudflare API Token 格式无效。')
@@ -63,7 +82,6 @@ export async function saveCloudflare(root, { token = '', zone = '', terms }) {
   const verified = zones.find(({ name }) => name === domain)?.id
   if (!zoneId.test(verified ?? '')) throw new Error('Token 无法访问预览域名所在的 Cloudflare 区域。')
   await request(`zones/${verified}/dns_records?per_page=5`)
-  if (tunnel) await request(`zones/${verified}/ssl/certificate_packs?deploy=production&per_page=5`)
   mkdirSync(join(root, '.local'), { recursive: true, mode: 0o700 })
   if (token) replaceFile(credentials(root), `dns_cloudflare_api_token = ${token}\n`, 0o600)
   replaceFile(settings(root), JSON.stringify({ root: domain, zoneId: verified }), 0o600)
@@ -75,7 +93,7 @@ async function cloudflareRequest(token, path, body) {
   const response = await fetch('https://api.cloudflare.com/client/v4/' + path, {
     method: body ? 'POST' : 'GET',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000),
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000), redirect: 'error',
   })
   const { success, result } = await response.json()
   if (!response.ok || !success) throw new Error(`Cloudflare API 请求失败（HTTP ${response.status}）`)
@@ -89,7 +107,7 @@ export async function ensureWildcard(request, zone, name, record, beforeWrite = 
       records[0].content !== record.content || records[0].proxied !== record.proxied)) {
     throw new Error('仓库通配 DNS 记录冲突，请在 Cloudflare 检查。')
   }
-  await beforeWrite()
+  await beforeWrite({ existing: records.length > 0 })
   if (!records.length) await request(path, { name, ...record })
 }
 
@@ -109,10 +127,8 @@ export async function ensureEdgeCertificate(request, zone, name, { wait = delay,
     existing ??= matching.find(({ status }) => status !== 'expired' && status !== 'deleted' && status !== 'inactive')
     if (certificates.length < 50) break
   }
-  current ??= existing ?? await request(`${path}/order`, {
-    type: 'advanced', hosts: [name], certificate_authority: 'google',
-    validation_method: 'txt', validity_days: 90, cloudflare_branding: name.length > 64,
-  })
+  current ??= existing
+  if (!current) throw new Error('请先在 Cloudflare 配置覆盖仓库域名的边缘证书。')
   for (let attempt = 0; ; attempt++) {
     if (current.hosts?.includes(name) && current.status === 'active') return
     if (!pendingCertificate.has(current.status) || !zoneId.test(current.id ?? '') || attempt === attempts || Date.now() >= deadline) {
@@ -123,9 +139,22 @@ export async function ensureEdgeCertificate(request, zone, name, { wait = delay,
   }
 }
 
-export function ensureTunnelWildcard(request, zone, name, target, certificateOptions) {
+async function checkTunnelEdge(host, request = fetch) {
+  try {
+    const response = await request(`https://prbeacon-edge-check.${host}/.well-known/prbeacon-edge`, {
+      method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(6000),
+    })
+    if (response.status === 204 && response.headers.has('cf-ray') && response.headers.get('x-prbeacon-edge') === 'preview') return
+  } catch {
+    // DNS, TLS and origin failures all require the operator to finish the Cloudflare setup.
+  }
+  throw new Error('Cloudflare Tunnel 的公网 HTTPS 尚未就绪，请检查通配域名、证书和回源。')
+}
+
+export function ensureTunnelWildcard(request, zone, name, target, options) {
   const record = { type: 'CNAME', content: target, proxied: true, ttl: 1 }
-  return ensureWildcard(request, zone, name, record, () => ensureEdgeCertificate(request, zone, name, certificateOptions))
+  return ensureWildcard(request, zone, name, record, ({ existing }) =>
+    existing ? checkTunnelEdge(name.slice(2), options?.fetch) : ensureEdgeCertificate(request, zone, name, options))
 }
 
 const reload = (root, config) => serviceCommand(root, config, ['exec', '-T', 'caddy', 'caddy', 'reload',
@@ -160,11 +189,14 @@ function repositoryNamespace(root, domain, id, repository) {
   mkdirSync(registry, { recursive: true, mode: 0o700 })
   const binding = join(registry, id)
   const previous = stat(binding) && readFileSync(binding, 'utf8')
-  if (previous) return previous
+  if (previous) {
+    if (!/^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/.test(previous)) throw new Error('已保存的仓库域名绑定无效。')
+    return previous
+  }
   const slug = repository.toLowerCase().replace(/[^a-z\d]+/g, '-').replace(/^-|-$/g, '')
   const claimed = new Set(readdirSync(registry).filter((name) => repositoryId.test(name))
     .map((name) => readFileSync(join(registry, name), 'utf8')))
-  const suffix = '--r' + id
+  const suffix = '-r' + id
   const fallback = slug.slice(0, 63 - suffix.length).replace(/-$/, '') + suffix
   const name = slug.length <= 63 && !claimed.has(slug) ? slug : fallback
   if (claimed.has(name)) throw new Error('仓库域名已被占用。')
@@ -176,15 +208,17 @@ function restrictSocket(root) {
   const socket = join(socketDir(root), 'provision.sock')
   if (!stat(socket)?.isSocket()) return
   if (process.getuid() === 0) chownSync(socket, 0, stat(join(root, 'state', 'public'))?.gid ?? 0)
-  chmodSync(socket, 0o660)
+  chmodSync(socket, process.env.PRBEACON_ROOTLESS === '1' ? 0o600 : 0o660)
 }
 
 export function serveRepositoryDomains(root, email) {
+  if (process.env.PRBEACON_ROOTLESS === '1' && !process.env.PRBEACON_PREVIEW_TUNNEL_ID) return () => {}
   const directory = socketDir(root)
   mkdirSync(directory, { recursive: true, mode: 0o755 })
   const socket = join(directory, 'provision.sock')
   rmSync(socket, { force: true })
   let busy = false
+  let activeRequests = 0
   const tunnelRequests = new Map()
   async function provision(id, repository) {
     const saved = savedSettings(root)
@@ -193,13 +227,15 @@ export function serveRepositoryDomains(root, email) {
     if (!config) throw new Error('请先应用域名配置。')
     const env = readEnv(config)
     if (env.PREVIEW_BASE_DOMAIN !== `preview.${saved.root}`) throw new Error('域名已变更，请重新确认 Cloudflare 配置。')
+    if (!await verifyProvisionRepository(id, repository, readRepositories(config), process.env.PREVIEW_GITHUB_READ_TOKEN || env.PREVIEW_GITHUB_READ_TOKEN)) {
+      return false
+    }
     const namespace = repositoryNamespace(root, saved.root, id, repository)
     const name = `${namespace}.${saved.root}`
     const tunnel = tunnelTarget()
     if (tunnel) {
       const key = `${tunnel}/${name}`
       if (!tunnelRequests.has(key)) {
-        if (tunnelRequests.size >= 8) throw new Error('正在配置多个仓库域名，请稍后重试。')
         const task = (async () => {
           const [request, zone] = await cloudflareZone(saved)
           await ensureTunnelWildcard(request, zone, `*.${name}`, tunnel)
@@ -209,6 +245,7 @@ export function serveRepositoryDomains(root, email) {
       }
       return tunnelRequests.get(key)
     }
+    if (process.env.PRBEACON_ROOTLESS === '1') throw new Error('Rootless 仓库域名要求使用 Cloudflare Tunnel。')
     const lineage = `prbeacon-repo-${name}`
     const certificate = join(lineageRoot, lineage)
     if (stat(join(certificate, 'fullchain.pem')) && stat(join(bundles(root), name + '.pem'))) return name
@@ -233,6 +270,9 @@ export function serveRepositoryDomains(root, email) {
 
   async function issueCertificate(saved, env, config, name, lineage, certificate) {
     const [request, zone] = await cloudflareZone(saved)
+    if (process.env.PRBEACON_ROOTLESS === '1' || process.env.PRBEACON_ALLOW_DIRECT_ORIGIN !== '1') {
+      throw new Error('DNS-only 仓库域名需要显式启用直连模式。使用 Cloudflare Tunnel 可保持源站仅本机监听。')
+    }
     let address = process.env.PR_PREVIEW_PUBLIC_IPV4
     if (!address) {
       const upload = await request(`zones/${zone}/dns_records?type=A&name=${encodeURIComponent(env.PREVIEW_UPLOAD_DOMAIN)}`)
@@ -252,24 +292,35 @@ export function serveRepositoryDomains(root, email) {
     return name
   }
 
-  const worker = createServer(async (request, response) => {
+  const worker = createServer({ headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 1000 }, async (request, response) => {
     const path = /^\/([1-9]\d{0,19})\/([A-Za-z\d-]+\/[A-Za-z\d_.-]+)$/.exec(request.url)
-    if (request.method !== 'POST' || !path || !repositoryName.test(path[2])) {
+    if (request.method !== 'POST' || request.headers.host !== 'localhost' || !path || !repositoryName.test(path[2]) ||
+        request.headers['transfer-encoding'] || ![undefined, '0'].includes(request.headers['content-length'])) {
       response.writeHead(400).end()
       return
     }
+    if (activeRequests >= maximumProvisions) {
+      response.writeHead(503, { 'Retry-After': '5' }).end()
+      return
+    }
+    activeRequests++
     try {
-      response.end(await provision(path[1], path[2]) ?? '')
+      const name = await provision(path[1], path[2])
+      if (name === false) response.writeHead(403).end()
+      else response.end(name ?? '')
     } catch (error) {
       console.error('仓库域名配置失败：%s', error.message)
       response.writeHead(503).end()
+    } finally {
+      activeRequests--
     }
   })
+  worker.maxConnections = maximumProvisions * 2
   worker.on('error', (error) => console.error('仓库域名服务不可用：%s', error.message))
   worker.listen(socket, () => restrictSocket(root))
   worker.unref()
   const refresh = setInterval(() => {
-    if (busy) return
+    if (busy || process.env.PRBEACON_ROOTLESS === '1') return
     try {
       const config = activeConfig(root)
       if (!config || !stat(bundles(root))) return

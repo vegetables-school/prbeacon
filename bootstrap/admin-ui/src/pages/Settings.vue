@@ -3,16 +3,14 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { Checkbox as TCheckbox, Form as TForm, FormItem as TFormItem, InputNumber as TInputNumber, MessagePlugin, TagInput as TTagInput, Textarea as TTextarea } from 'tdesign-vue-next'
 import { api, runJob } from '../api'
 import { formatTime } from '../format'
-import OwnerCodeField from '../OwnerCodeField.vue'
 
-const props = defineProps({ authMethod: String })
 
 const emit = defineEmits(['unauthorized'])
 const config = ref(null)
-const form = reactive({ domain: '', previewDomain: '', owners: [] })
-const ownerDraft = ref('')
-const ownerError = ref('')
-const ownerLogin = /^[a-z0-9][a-z0-9-]{0,38}$/i
+const form = reactive({ domain: '', previewDomain: '', repositories: [] })
+const repositoryDraft = ref('')
+const repositoryError = ref('')
+const repositoryName = /^[a-z0-9][a-z0-9-]{0,38}\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i
 const dns = reactive({ dnsKey: '', dnsSecret: '', terms: false })
 const cloudflare = reactive({ token: '', zone: '', terms: false })
 const cam = reactive({ uin: '', domains: '' })
@@ -24,20 +22,16 @@ const diagnosticThemes = { OK: 'success', INFO: 'default', WARN: 'warning', FAIL
 const ratePolicy = reactive({})
 const updateRepository = ref('')
 const updateTarget = ref(null)
-const updateCode = ref('')
 const updateError = ref('')
 
 function requestUpdateSource() {
-  if (props.authMethod !== 'authy') return saveUpdateSource()
   updateTarget.value = updateRepository.value.trim()
-  updateCode.value = ''
   updateError.value = ''
 }
 
 function closeUpdateSource() {
   if (busy.value) return
   updateTarget.value = null
-  updateCode.value = ''
 }
 const changing = ref(false)
 const separateUpload = ref(false)
@@ -46,8 +40,8 @@ const normalized = (value) => value.trim().toLowerCase()
 const domainsChanged = computed(() => config.value && (
   normalized(form.previewDomain) !== config.value.previewDomain || normalized(form.domain) !== config.value.domain
 ))
-const ownersChanged = computed(() => config.value && (
-  Boolean(ownerDraft.value.trim()) || form.owners.join('\n') !== config.value.owners
+const repositoriesChanged = computed(() => config.value && (
+  Boolean(repositoryDraft.value.trim()) || form.repositories.join('\n') !== config.value.repositories
 ))
 
 const plan = computed(() => {
@@ -76,47 +70,47 @@ function update(fields) {
   config.value = fields
   Object.assign(ratePolicy, fields.ratePolicy)
   updateRepository.value = fields.updateSource?.repository ?? ''
-  Object.assign(form, { domain: fields.domain, previewDomain: fields.previewDomain, owners: fields.owners.split(/\s+/).filter(Boolean) })
+  Object.assign(form, { domain: fields.domain, previewDomain: fields.previewDomain, repositories: fields.repositories.split(/\s+/).filter(Boolean) })
   separateUpload.value = Boolean(fields.domain)
-  ownerDraft.value = ''
-  ownerError.value = ''
+  repositoryDraft.value = ''
+  repositoryError.value = ''
 }
 
-function addOwners(input) {
+function addRepositories(input) {
   const names = input.split(/[\s,，]+/).filter(Boolean)
-  const invalid = names.find((name) => !ownerLogin.test(name))
+  const invalid = names.find((name) => !repositoryName.test(name))
   if (invalid) {
-    ownerError.value = `「${invalid}」不是有效的 GitHub 用户名或组织名。`
+    repositoryError.value = `「${invalid}」不是有效的 GitHub 仓库（owner/repo）。`
     return false
   }
-  const next = new Map(form.owners.map((name) => [name.toLowerCase(), name]))
+  const next = new Map(form.repositories.map((name) => [name.toLowerCase(), name]))
   for (const name of names) if (!next.has(name.toLowerCase())) next.set(name.toLowerCase(), name)
   if (next.size > 50) {
-    ownerError.value = '最多填写 50 个 GitHub 所属方。'
+    repositoryError.value = '最多填写 50 个 GitHub 仓库。'
     return false
   }
-  form.owners = [...next.values()]
-  ownerDraft.value = ''
-  ownerError.value = ''
+  form.repositories = [...next.values()]
+  repositoryDraft.value = ''
+  repositoryError.value = ''
   return true
 }
 
-function changeOwnerDraft(value, { trigger }) {
+function changeRepositoryDraft(value, { trigger }) {
   if (trigger === 'blur' || trigger === 'enter') return
-  ownerDraft.value = value
-  ownerError.value = ''
+  repositoryDraft.value = value
+  repositoryError.value = ''
 }
 
-function changeOwners(value, { trigger }) {
+function changeRepositories(value, { trigger }) {
   if (trigger === 'enter') return
-  form.owners = value
-  ownerError.value = ''
+  form.repositories = value
+  repositoryError.value = ''
 }
 
-function pasteOwners({ e, pasteValue }) {
+function pasteRepositories({ e, pasteValue }) {
   if (!/[\n\r,，]/.test(pasteValue)) return
   e.preventDefault()
-  addOwners([ownerDraft.value, pasteValue].join('\n'))
+  addRepositories([repositoryDraft.value, pasteValue].join('\n'))
 }
 
 async function load() {
@@ -173,12 +167,12 @@ async function action(name, values = {}) {
 }
 
 async function saveUpdateSource() {
-  if (busy.value || (props.authMethod === 'authy' && (updateTarget.value === null || !/^\d{6}$/.test(updateCode.value)))) return
+  if (busy.value || updateTarget.value === null) return
   busy.value = 'update-source'
   updateError.value = ''
   try {
     config.value.updateSource = await api('/api/updates/source', {
-      repository: updateTarget.value ?? updateRepository.value, ownerCode: updateCode.value,
+      repository: updateTarget.value,
     })
     updateRepository.value = config.value.updateSource.repository
     updateTarget.value = null
@@ -187,7 +181,6 @@ async function saveUpdateSource() {
     if (updateTarget.value !== null && failure.status !== 401) updateError.value = failure.message
     else handle(failure)
   } finally {
-    updateCode.value = ''
     busy.value = ''
   }
 }
@@ -197,12 +190,12 @@ function save() {
     MessagePlugin.warning('请填写 PR 预览根域名。')
     return
   }
-  if (!addOwners(ownerDraft.value)) return
-  if (!form.owners.length) {
-    ownerError.value = '请至少添加一个 GitHub 用户名或组织名。'
+  if (!addRepositories(repositoryDraft.value)) return
+  if (!form.repositories.length) {
+    repositoryError.value = '请至少添加一个 GitHub 仓库（owner/repo）。'
     return
   }
-  action('save', { ...form, owners: form.owners.join('\n') })
+  action('save', { ...form, repositories: form.repositories.join('\n') })
 }
 
 function bindCertificate() {
@@ -270,25 +263,25 @@ onMounted(load)
                 <dd class="muted">{{ detail }}</dd>
               </div>
             </dl>
-            <t-form-item label="允许发布的 GitHub 所属方" name="owners" required>
+            <t-form-item label="允许发布的 GitHub 仓库" name="repositories" required>
               <div class="owner-field">
-                <t-tag-input :value="form.owners" :input-value="ownerDraft" excess-tags-display-type="break-line"
-                  :disabled="Boolean(busy)" :status="ownerError ? 'error' : 'default'"
-                  :input-props="{ 'aria-label': 'GitHub 所属方', autocomplete: 'off' }"
-                  placeholder="输入 GitHub 用户名或组织名" @input-change="changeOwnerDraft" @change="changeOwners"
-                  @enter="(_, { inputValue }) => addOwners(inputValue)" @paste="pasteOwners">
+                <t-tag-input :value="form.repositories" :input-value="repositoryDraft" excess-tags-display-type="break-line"
+                  :disabled="Boolean(busy)" :status="repositoryError ? 'error' : 'default'"
+                  :input-props="{ 'aria-label': 'GitHub 仓库', autocomplete: 'off' }"
+                  placeholder="输入 GitHub 仓库（owner/repo）" @input-change="changeRepositoryDraft" @change="changeRepositories"
+                  @enter="(_, { inputValue }) => addRepositories(inputValue)" @paste="pasteRepositories">
                   <template #tag="{ value }">
-                    <a class="owner-link" :href="'https://github.com/' + encodeURIComponent(value)"
+                    <a class="owner-link" :href="'https://github.com/' + value.split('/').map(encodeURIComponent).join('/')"
                       :aria-label="`在 GitHub 上查看 ${value}（新标签页）`" target="_blank" rel="noopener noreferrer" @click.stop>{{ value }} ↗</a>
                   </template>
                 </t-tag-input>
-                <small v-if="ownerError" class="owner-error" role="alert">{{ ownerError }}</small>
-                <small v-else class="muted">按 Enter 添加，支持粘贴多行。</small>
+                <small v-if="repositoryError" class="owner-error" role="alert">{{ repositoryError }}</small>
+                <small v-else class="muted">按 Enter 添加，支持粘贴多行。每个公开仓库需单独登记。</small>
               </div>
             </t-form-item>
             <div class="settings-actions">
               <t-button type="submit" :loading="busy === 'save'" :disabled="Boolean(busy && busy !== 'save')">保存配置</t-button>
-              <small v-if="domainsChanged || ownersChanged" class="muted">有未保存的更改</small>
+              <small v-if="domainsChanged || repositoriesChanged" class="muted">有未保存的更改</small>
             </div>
           </t-form>
         </t-card>
@@ -373,7 +366,7 @@ onMounted(load)
           <t-form-item label="每个 PR 每小时的页面访问总量" name="previewPerPrHour" tips="合计所有 IP 的页面访问。填 0 可关闭此上限。">
             <t-input-number v-model="ratePolicy.previewPerPrHour" :min="0" :max="1000000" :step="1" />
           </t-form-item>
-          <t-form-item label="每个 GitHub 所属方的每日上传" name="uploadsPerOwnerDay" tips="同一所属方的所有仓库共用额度。">
+          <t-form-item label="每个 GitHub 仓库的每日上传" name="uploadsPerOwnerDay" tips="同一所属方的所有仓库共用额度。">
             <t-input-number v-model="ratePolicy.uploadsPerOwnerDay" :min="0" :max="1000000" :step="1" />
           </t-form-item>
           <p class="settings-hint muted">按 UTC 整点或零点重置。0 表示关闭。JS、CSS 和图片不占页面额度。</p>
@@ -401,7 +394,7 @@ onMounted(load)
           </template>
         </dl>
         <div class="dialog-actions">
-          <t-button :disabled="!config.owners || !config.certificate || (config.certificateError && !config.activeDomain) || domainsChanged || ownersChanged || Boolean(busy)" @click="action('apply')">应用配置并启动</t-button>
+          <t-button :disabled="!config.repositories || !config.certificate || (config.certificateError && !config.activeDomain) || domainsChanged || repositoriesChanged || Boolean(busy)" @click="action('apply')">应用配置并启动</t-button>
           <t-button variant="outline" :disabled="!config.activeNames?.length || Boolean(busy)" @click="action('restart')">重启服务</t-button>
           <t-button variant="outline" :loading="busy === 'status'" :disabled="Boolean(busy)" @click="action('status')">运行诊断</t-button>
         </div>
@@ -409,12 +402,11 @@ onMounted(load)
     </template>
     <div v-else-if="!error" class="loading-area"><t-loading text="正在加载配置" /></div>
     <t-dialog :visible="updateTarget !== null" header="确认更新源" role="dialog" aria-label="确认更新源" aria-modal="true"
-      :confirm-btn="{ content: '确认保存', loading: busy === 'update-source', disabled: !/^\d{6}$/.test(updateCode) }"
+      :confirm-btn="{ content: '确认保存', loading: busy === 'update-source' }"
       :close-on-overlay-click="false" @confirm="saveUpdateSource" @close="closeUpdateSource" @cancel="closeUpdateSource">
       <form v-if="updateTarget !== null" class="device" @submit.prevent="saveUpdateSource">
         <p>{{ updateTarget ? '将更新源改为 ' + updateTarget + '。' : '将清除自定义更新源。' }}</p>
         <t-alert v-if="updateError" theme="error" :message="updateError" />
-        <OwnerCodeField v-model="updateCode" :disabled="Boolean(busy)" />
       </form>
     </t-dialog>
   </section>

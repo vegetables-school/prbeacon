@@ -1,17 +1,56 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, chownSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
+import { accessSync, constants, chmodSync, chownSync, mkdirSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { stat } from './config.mjs'
 
-const secretNames = ['PR_PREVIEW_GITHUB_TOKEN', 'PR_PREVIEW_ADMIN_CLIENT_ID', 'PRBEACON_RELEASE_TOKEN']
+const secretNames = ['PR_PREVIEW_GITHUB_TOKEN', 'PRBEACON_RELEASE_TOKEN']
+
+export function rootlessEnabled() {
+  return process.env.PRBEACON_ROOTLESS === '1'
+}
+
+export function dockerRuntime(args, env) {
+  if (!rootlessEnabled()) return args
+  const uid = process.getuid?.()
+  if (process.platform !== 'linux' || !uid) throw new Error('Rootless 模式要求独立的 Linux 非 root 服务账号。')
+  const socket = `/run/user/${uid}/docker.sock`
+  const info = stat(socket)
+  if (!info?.isSocket() || info.uid !== uid) throw new Error('未找到当前服务账号的 Rootless Docker socket。')
+  let rootfulWritable = false
+  try {
+    accessSync('/run/docker.sock', constants.W_OK)
+    rootfulWritable = true
+  } catch (error) {
+    if (!['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM'].includes(error.code)) throw error
+  }
+  if (rootfulWritable) throw new Error('服务账号仍可访问 rootful Docker，请先撤销此权限。')
+  delete env.DOCKER_CONTEXT
+  delete env.DOCKER_HOST
+  return ['--host', 'unix://' + socket, ...args]
+}
+
+export function assertRootlessDocker() {
+  if (!rootlessEnabled()) return
+  const env = { ...process.env }
+  const args = dockerRuntime(['info', '--format', '{{json .SecurityOptions}}'], env)
+  const result = spawnSync('docker', args, { env, encoding: 'utf8', timeout: 5000 })
+  let security = []
+  if (result.status === 0) {
+    try { security = JSON.parse(result.stdout) } catch {}
+  }
+  if (!Array.isArray(security) || !security.includes('name=rootless')) {
+    throw new Error('当前 Docker 守护进程未通过 Rootless 验证。')
+  }
+}
 
 export function run(command, args, cwd, capture = false, extraEnv = {}) {
   const env = { ...process.env }
   for (const name of secretNames) delete env[name]
-  const result = spawnSync(command, args, {
+  Object.assign(env, extraEnv)
+  const result = spawnSync(command, command === 'docker' ? dockerRuntime(args, env) : args, {
     cwd,
-    env: { ...env, ...extraEnv },
+    env,
     encoding: 'utf8',
     stdio: capture ? ['inherit', 'pipe', 'inherit'] : 'inherit',
   })
@@ -52,6 +91,7 @@ export function prepareState(directory, publisher, caddy = `${process.getuid()}:
   }
   for (const [name, user, mode] of [
     ['public-incoming', publisher, 0o755], ['public', publisher, 0o755], ['visits', caddy, 0o700], ['repository-tls', caddy, 0o700],
+    ['domain-provisioning', `${process.getuid()}:${process.getgid()}`, 0o755],
   ]) {
     const ids = /^(\d+):(\d+)$/.exec(user ?? '')
     if (!ids) throw new Error('Compose must specify the numeric UID and GID for ' + name)
