@@ -55,4 +55,4 @@ PRBEACON_ROOTLESS=1 DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock" \
 
 本地验收不能替代部署后两真实网络、实际 Certbot lineage 和正式签名更新链路的复验。
 
-更新解包使用 Python 标准库 `tarfile` 的显式 `data` 过滤器，保留路径及文件类型白名单、签名和摘要校验，不关闭 `RestrictSUIDSGID`。服务安装前会检查安全过滤器是否可用。CI 在非 root、`NoNewPrivileges`、`RestrictSUIDSGID`、`PrivateTmp` 和只读系统目录下运行完整 Compose 更新回滚验收。
+更新解包使用 Python 标准库 `tarfile` 的显式 `data` 过滤器，保留路径及文件类型白名单、签名和摘要校验，不关闭 `RestrictSUIDSGID`。服务安装前会检查安全过滤器是否可用。CI 分别运行完整 Rootless Compose 更新回滚验收，以及非 root、`NoNewPrivileges`、`RestrictSUIDSGID`、`PrivateTmp` 和只读系统目录下的实际签名解包及镜像加载验收；产物构建与受限的管理进程分开。
