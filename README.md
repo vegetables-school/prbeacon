@@ -142,3 +142,5 @@ npm --prefix bootstrap/admin-ui ci
 npm --prefix bootstrap/admin-ui run build
 node --test bootstrap/test/e2e/version-updates.test.mjs
 ```
+
+PR preview uploads use the pinned PRBeacon Action and the original GitHub artifact. The upload endpoint verifies the repository, PR, commit SHA and artifact digest before publication.
