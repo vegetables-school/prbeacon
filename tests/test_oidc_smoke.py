@@ -560,7 +560,8 @@ class PreviewIsolation(unittest.TestCase):
     def publication(self):
         bundle = io.BytesIO()
         with zipfile.ZipFile(bundle, "w") as archive:
-            archive.writestr("index.html", "<h1>Authorized artifact</h1>")
+            archive.writestr(zipfile.ZipInfo("index.html", (2020, 1, 1, 0, 0, 0)),
+                             "<h1>Authorized artifact</h1>")
         body = bundle.getvalue()
         return Publication("1", SHA, f"{RUN_ID}-1", hashlib.sha256(body).hexdigest()), body
 
