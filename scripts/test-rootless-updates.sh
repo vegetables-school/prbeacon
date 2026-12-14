@@ -5,6 +5,14 @@ set -euo pipefail
 root=$(pwd)
 operator=prbeacon-ci
 if ! command -v dockerd-rootless-setuptool.sh >/dev/null || ! command -v newuidmap >/dev/null; then
+  # Hosted runners include Docker binaries but not necessarily Docker's apt source.
+  sudo install -m 0755 -d /etc/apt/keyrings
+  curl --fail --silent --show-error --location --retry 3 https://download.docker.com/linux/ubuntu/gpg |
+    sudo tee /etc/apt/keyrings/prbeacon-docker.asc >/dev/null
+  sudo chmod 0644 /etc/apt/keyrings/prbeacon-docker.asc
+  codename=$(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/prbeacon-docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' \
+    "$(dpkg --print-architecture)" "$codename" | sudo tee /etc/apt/sources.list.d/prbeacon-docker.list >/dev/null
   sudo apt-get update -qq
   sudo apt-get install -y docker-ce-rootless-extras uidmap dbus-user-session slirp4netns
 fi
