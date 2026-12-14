@@ -49,7 +49,8 @@ sudo systemd-run --quiet --wait --pipe --collect --unit=prbeacon-update-acceptan
   -p ProtectSystem=strict -p "ReadWritePaths=/home/$operator" -p UMask=0077 \
   /usr/bin/env HOME="/home/$operator" XDG_RUNTIME_DIR="/run/user/$uid" \
   DOCKER_CONFIG="/home/$operator/.docker" DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
-  DOCKER_CONTEXT= PRBEACON_ROOTLESS=1 TMPDIR="$stage/tmp" PATH="$node_dir:$PATH" bash -c '
+  DOCKER_CONTEXT= PRBEACON_ROOTLESS=1 TMPDIR="$stage/tmp" PATH="$node_dir:$PATH" \
+  LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" bash -c '
   set -euo pipefail
   cd "$1/repo"
   docker info --format "{{json .SecurityOptions}}"
