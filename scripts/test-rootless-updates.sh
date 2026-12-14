@@ -36,7 +36,10 @@ run=(sudo runuser -u "$operator" -- env HOME="/home/$operator" XDG_RUNTIME_DIR="
   DOCKER_CONFIG="/home/$operator/.docker" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
   DOCKER_CONTEXT= PATH="$node_dir:$PATH" bash -c 'cd "$HOME"; exec "$@"' --)
 trap '"${run[@]}" systemctl --user stop docker.service >/dev/null 2>&1 || true' EXIT
-"${run[@]}" dockerd-rootless-setuptool.sh install --force
+if ! "${run[@]}" dockerd-rootless-setuptool.sh install --force; then
+  "${run[@]}" journalctl --user --unit docker.service --no-pager -n 60 || true
+  exit 1
+fi
 "${run[@]}" env PRBEACON_ROOTLESS=1 bash -c '
   set -euo pipefail
   cd "$1/repo"
