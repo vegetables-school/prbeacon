@@ -43,8 +43,8 @@ jobs:
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
           DEMO_URL="${DEMO_URL%/}/"
           repo_slug="$(printf '%s' "${GITHUB_REPOSITORY,,}" | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g')"
-          [[ "$DEMO_URL" =~ ^https://(pr-${PR}-r${GITHUB_REPOSITORY_ID}|pr-${PR}--${repo_slug}(--r${GITHUB_REPOSITORY_ID})?)\.preview\.[a-z0-9.-]+/$ ]] ||
-            [[ "$DEMO_URL" =~ ^https://pr-${PR}\.${repo_slug}(--r${GITHUB_REPOSITORY_ID})?\.[a-z0-9.-]+/$ ]]
+          [[ "$DEMO_URL" =~ ^https://(pr-${PR}-r${GITHUB_REPOSITORY_ID}|pr-${PR}--${repo_slug}(-{1,2}r${GITHUB_REPOSITORY_ID})?)\.preview\.[a-z0-9.-]+/$ ]] ||
+            [[ "$DEMO_URL" =~ ^https://pr-${PR}\.${repo_slug}(-{1,2}r${GITHUB_REPOSITORY_ID})?\.[a-z0-9.-]+/$ ]]
           curl -q --fail --silent --show-error --retry 3 --max-time 15 --output /dev/null "$DEMO_URL"
           printf 'url=%s\n' "$DEMO_URL" >> "$GITHUB_OUTPUT"
           printf '🌐 [打开 Demo 预览](%s)\n' "$DEMO_URL" >> "$GITHUB_STEP_SUMMARY"
