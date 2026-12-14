@@ -6,7 +6,7 @@ import { parseEnv } from 'node:util'
 
 const files = new Map([
   ['.env', 0o600],
-  ['owners.json', 0o644],
+  ['repositories.json', 0o644],
   ['tls/fullchain.pem', 0o644],
   ['tls/privkey.pem', 0o600],
 ])
@@ -131,18 +131,19 @@ export function panelConfig(previous, input) {
     ...(previewRoot === domain ? {} : { PREVIEW_PUBLIC_ROOT_DOMAIN: previewRoot }),
     PREVIEW_UID: previous.PREVIEW_UID || process.getuid() || 1000,
     PREVIEW_GID: previous.PREVIEW_GID || process.getgid() || 1000,
+    ...(previous.PREVIEW_HTTPS_PUBLISH ? { PREVIEW_HTTPS_PUBLISH: previous.PREVIEW_HTTPS_PUBLISH } : {}),
     ...(previous.PREVIEW_CADDY_TRUSTED_PROXIES ? { PREVIEW_CADDY_TRUSTED_PROXIES: previous.PREVIEW_CADDY_TRUSTED_PROXIES } : {}),
     ...(previous.PREVIEW_GITHUB_READ_TOKEN ? { PREVIEW_GITHUB_READ_TOKEN: previous.PREVIEW_GITHUB_READ_TOKEN } : {}),
   }
 }
 
-export function writePanelConfig(directory, env, owners) {
+export function writePanelConfig(directory, env, repositories) {
   const values = Object.entries(env)
   if (values.some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || /[\r\n'\\]/.test(value))) {
     throw new Error('现有 .env 包含面板无法保留的自定义值')
   }
   replaceFile(join(directory, '.env'), values.map(([key, value]) => `${key}='${value}'\n`).join(''), 0o600)
-  if (owners.length) replaceFile(join(directory, 'owners.json'), JSON.stringify(owners, null, 2) + '\n', 0o644)
+  if (repositories.length) replaceFile(join(directory, 'repositories.json'), JSON.stringify(repositories, null, 2) + '\n', 0o644)
 }
 
 export function installCertificate(directory, env, chain, key) {

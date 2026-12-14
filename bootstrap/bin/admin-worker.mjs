@@ -1,7 +1,7 @@
 import { saveCloudflare } from './cloudflare-domains.mjs'
 import { managePreview } from './admin-previews.mjs'
 import { hasConfig, panelConfig, readEnv, writePanelConfig } from './config.mjs'
-import { readOwners, resolveOwners } from './owners.mjs'
+import { readRepositories, resolveRepositories } from './repositories.mjs'
 import { checkDeploymentDirectory, runDeployment } from './deployment.mjs'
 import { saveRatePolicy } from './rate-policy.mjs'
 import { saveRenewalAccount } from './renewal.mjs'
@@ -21,11 +21,11 @@ async function execute({ action, directory, fields, certificateEmail, port }) {
   if (action === 'save') {
     checkDeploymentDirectory(directory)
     const env = panelConfig(readEnv(directory), fields)
-    const previousOwners = readOwners(directory)
-    const owners = fields.owners?.trim() ? await resolveOwners(fields.owners, previousOwners) : previousOwners
-    writePanelConfig(directory, env, owners)
-    return owners.length ? '配置已保存。证书就绪后可以应用配置并启动。'
-      : '域名已保存。现在可以配置解析并绑定证书，启用上传前请填写 GitHub 用户或组织。'
+    const previousRepositories = readRepositories(directory)
+    const repositories = fields.repositories?.trim() ? await resolveRepositories(fields.repositories, previousRepositories) : previousRepositories
+    writePanelConfig(directory, env, repositories)
+    return repositories.length ? '配置已保存。证书就绪后可以应用配置并启动。'
+      : '域名已保存。现在可以配置解析并绑定证书，启用上传前请填写 GitHub 仓库 owner/repo。'
   }
 
   if (action === 'apply' || action === 'restart') return runDeployment(directory, action)

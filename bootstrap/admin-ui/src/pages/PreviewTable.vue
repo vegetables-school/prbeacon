@@ -2,11 +2,10 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Empty as TEmpty, MessagePlugin, Pagination as TPagination, RadioButton as TRadioButton, RadioGroup as TRadioGroup, Table as TTable } from 'tdesign-vue-next'
 import { api, runJob } from '../api'
-import OwnerCodeField from '../OwnerCodeField.vue'
 import { formatBytes, formatTime } from '../format'
 import VisitTrend from './VisitTrend.vue'
 
-const props = defineProps({ repositoryId: { type: String, required: true }, accessRole: String, authMethod: String })
+const props = defineProps({ repositoryId: { type: String, required: true } })
 const emit = defineEmits(['unauthorized', 'changed'])
 const rows = ref([])
 const loading = ref(false)
@@ -21,13 +20,6 @@ const pageSize = 10
 const operation = ref(null)
 const saving = ref(false)
 const pending = ref(null)
-const ownerCode = ref('')
-const ownerError = ref('')
-const needsOwnerCode = computed(() => props.authMethod === 'authy' && pending.value?.action === 'delete')
-watch(pending, () => {
-  ownerCode.value = ''
-  ownerError.value = ''
-})
 const traffic = ref(null)
 const trafficBusy = ref(false)
 const trafficError = ref('')
@@ -150,15 +142,13 @@ async function refreshHistory() {
 }
 
 async function manage() {
-  if (saving.value || !pending.value || (needsOwnerCode.value && !/^\d{6}$/.test(ownerCode.value))) return
+  if (saving.value || !pending.value) return
   const { action, row } = pending.value
   saving.value = true
   error.value = ''
-  ownerError.value = ''
   try {
     const config = await runJob('manage-preview', {
       operation: action, repositoryId: row.repositoryId, pr: row.pr, release: row.release,
-      ...(needsOwnerCode.value ? { ownerCode: ownerCode.value } : {}),
     })
     MessagePlugin.success(config.result?.message || '操作完成。')
     operation.value = null
@@ -167,15 +157,11 @@ async function manage() {
     await refresh()
   } catch (failure) {
     if (failure.status === 401) emit('unauthorized')
-    else if (needsOwnerCode.value) {
-      ownerError.value = failure.message
-      return
-    } else MessagePlugin.error(failure.message)
+    else MessagePlugin.error(failure.message)
     operation.value = null
     pending.value = null
   } finally {
     saving.value = false
-    ownerCode.value = ''
   }
 }
 
@@ -248,7 +234,7 @@ onUnmounted(() => {
               @click="pending = { action: 'unpublish', row }">关闭预览</t-button>
             <t-button v-if="row.canReopen" theme="primary" variant="outline" size="small" :disabled="saving"
               @click="pending = { action: 'reopen', row }">重新开启预览</t-button>
-            <t-button v-if="props.accessRole === 'owner'" theme="danger" variant="text" size="small" :disabled="saving"
+            <t-button theme="danger" variant="text" size="small" :disabled="saving"
               @click="pending = { action: 'delete', row }">删除部署</t-button>
           </div>
         </template>
@@ -336,15 +322,11 @@ onUnmounted(() => {
       <template #footer><t-button variant="outline" @click="operation = null">关闭详情</t-button></template>
     </t-dialog>
     <t-dialog :visible="Boolean(pending)" :header="confirmation?.title"
-      :confirm-btn="{ content: confirmation?.confirm, theme: confirmation?.theme, loading: saving, disabled: needsOwnerCode && !/^\d{6}$/.test(ownerCode) }"
+      :confirm-btn="{ content: confirmation?.confirm, theme: confirmation?.theme, loading: saving }"
       :close-on-overlay-click="false" @confirm="manage" @close="!saving && (pending = null)" @cancel="!saving && (pending = null)">
       <template v-if="pending">
         <p>{{ pending.row.repository || '仓库 ' + pending.row.repositoryId }} · PR #{{ pending.row.pr }}</p>
         <p>{{ confirmation.detail }}</p>
-        <t-alert v-if="ownerError" theme="error" :message="ownerError" />
-        <form v-if="needsOwnerCode" @submit.prevent="manage">
-          <OwnerCodeField v-model="ownerCode" :disabled="saving" />
-        </form>
       </template>
     </t-dialog>
   </section>

@@ -20,20 +20,31 @@ case "$directory:$node_bin" in
 esac
 test -f "$directory/bootstrap/bin/prbeacon.mjs"
 test -x "$node_bin"
-id -- "$operator" >/dev/null
+uid=$(id -u -- "$operator")
+test "$uid" -ne 0
 command -v flock >/dev/null
 
 cat > "/etc/systemd/system/$unit".service <<UNIT
 [Unit]
 Description=Renew the PRBeacon TLS certificate
-After=network-online.target docker.service
-Wants=network-online.target
+After=network-online.target user@$uid.service
+Wants=network-online.target user@$uid.service
 
 [Service]
 Type=oneshot
 User=$operator
 WorkingDirectory=$directory
-ExecStart=$node_bin $directory/bootstrap/bin/prbeacon.mjs renew --dir $directory
+EnvironmentFile=-$directory/.local/admin.env
+Environment=XDG_RUNTIME_DIR=/run/user/$uid
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+InaccessiblePaths=-/run/docker.sock
+ReadWritePaths=$directory
+ExecStart=/usr/bin/env PRBEACON_ROOTLESS=1 $node_bin $directory/bootstrap/bin/prbeacon.mjs renew --dir $directory
 TimeoutStartSec=10min
 UNIT
 

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,7 @@ class RateLimitTests(unittest.TestCase):
     def open_limiter(self):
         limiter = RateLimits(self.root, self.policy, lambda: self.now)
         self.addCleanup(limiter.db.close)
+        self.addCleanup(limiter.visits.close)
         return limiter
 
     def test_daily_defaults_survive_restart_and_are_independent_per_ip_and_owner(self):
@@ -63,6 +65,17 @@ class RateLimitTests(unittest.TestCase):
         self.assertFalse(try_visit(1))
         rejected = 2 + results.index(False)
         self.assertTrue(try_visit(rejected))
+
+    def test_full_visit_counter_does_not_take_down_upload_quota(self):
+        db = self.limiter.visits
+        pages, = db.execute("PRAGMA page_count").fetchone()
+        db.execute(f"PRAGMA max_page_count = {pages}")
+        with self.assertRaises(sqlite3.OperationalError):
+            for index in range(500):
+                with self.limiter.visit(f"101/{index}", "203.0.113.1"):
+                    pass
+        with self.limiter.upload("77"):
+            pass
 
     def test_unsuccessful_grant_does_not_spend_an_upload(self):
         self.policy.write_text(json.dumps({"uploadsPerOwnerDay": 1}))

@@ -1,10 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 
-import { accessIdentityVerifier, readAdminAccess } from './admin-access.mjs'
-import { readAdminSettings, saveAdminSettings } from './admin-setup.mjs'
+import { accessIdentityVerifier, readAccessConfig } from './admin-access.mjs'
+import { replaceFile } from './config.mjs'
 
 const flowAge = 5 * 60 * 1000
 const sessionAge = 8 * 60 * 60 * 1000
@@ -16,17 +16,28 @@ const matches = (expected, value) => opaquePattern.test(value ?? '') &&
   timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(digest(value), 'hex'))
 
 export function readAccessLogin(env = process.env) {
-  const access = readAdminAccess({
-    PRBEACON_ADMIN_HOST: env.PRBEACON_ACCESS_LOGIN_HOST,
-    PRBEACON_ACCESS_TEAM: env.PRBEACON_ACCESS_LOGIN_TEAM,
-    PRBEACON_ACCESS_AUD: env.PRBEACON_ACCESS_LOGIN_AUD,
-    PRBEACON_ACCESS_EMAIL: env.PRBEACON_ACCESS_LOGIN_EMAIL,
-  })
   const port = Number(env.PRBEACON_ACCESS_LOGIN_PORT ?? 8942)
-  if (!access || !Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new Error('Cloudflare 登录需要填写 PRBEACON_ACCESS_LOGIN_HOST、TEAM、AUD、EMAIL 和有效的回调端口。')
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error('Cloudflare 登录的回调端口必须是 1024–65535。')
   }
-  return { ...access, port }
+  return { ...readAccessConfig(env), port }
+}
+
+const sessionPath = (directory, port) => join(directory, '.local', 'admin-ssh-access-session-' + port + '.json')
+
+export function clearAccessSession(directory, port) {
+  rmSync(sessionPath(directory, port), { force: true })
+}
+
+function readAccessSession(path) {
+  try {
+    const file = lstatSync(path)
+    if (!file.isFile() || (file.mode & 0o077) || file.size > 2048) return undefined
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return undefined
+    throw error
+  }
 }
 
 export function createAccessLogin({ directory, adminPort, config, fetchAccessKeys }) {
@@ -34,10 +45,10 @@ export function createAccessLogin({ directory, adminPort, config, fetchAccessKey
   const localOrigin = 'http://127.0.0.1:' + adminPort
   const publicOrigin = 'https://' + config.host
   const verify = accessIdentityVerifier(config, fetchAccessKeys)
-  const sessionName = 'admin-ssh-access-session-' + adminPort
+  const path = sessionPath(directory, adminPort)
   const scope = digest(JSON.stringify([config.host, config.issuer, config.audience, config.email]))
   const flows = new Map()
-  let current = readAdminSettings(directory, sessionName)
+  let current = readAccessSession(path)
   if (current?.scope !== scope || !/^[0-9a-f]{64}$/.test(current?.digest ?? '') ||
       !Number.isSafeInteger(current?.expires) || typeof current?.subject !== 'string') current = undefined
 
@@ -66,7 +77,8 @@ export function createAccessLogin({ directory, adminPort, config, fetchAccessKey
     const session = opaque()
     const expires = Math.min(flow.identity.expires, now + sessionAge)
     const next = { scope, subject: flow.identity.subject, expires, digest: digest(session) }
-    saveAdminSettings(directory, sessionName, next)
+    mkdirSync(join(directory, '.local'), { recursive: true, mode: 0o700 })
+    replaceFile(path, JSON.stringify(next) + '\n', 0o600)
     current = next
     flows.delete(state)
     return [setCookie(flowCookie, '', 0), setCookie(sessionCookie, session, Math.ceil((expires - now) / 1000))]
@@ -84,7 +96,7 @@ export function createAccessLogin({ directory, adminPort, config, fetchAccessKey
   }
 
   function logout(browser) {
-    rmSync(join(directory, '.local', sessionName + '.json'), { force: true })
+    clearAccessSession(directory, adminPort)
     current = undefined
     for (const [state, flow] of flows) {
       if (matches(flow.browser, browser)) flows.delete(state)

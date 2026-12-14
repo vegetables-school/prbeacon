@@ -1,5 +1,6 @@
 """Repository storage accounting and expiry for the public preview service."""
 
+import errno
 import fcntl
 import json
 import os
@@ -14,8 +15,12 @@ from pathlib import Path
 from preview.catalog import finish_publication, get_preview, save_preview, timestamp
 from preview.protocol import DIGEST, PR, REPOSITORY_ID, SHA, UPLOAD
 
-REPOSITORY_QUOTA = json.loads(Path(__file__).with_name("limits.json").read_text())["repositoryQuotaBytes"]
+limits = json.loads(Path(__file__).with_name("limits.json").read_text())
+REPOSITORY_QUOTA = limits["repositoryQuotaBytes"]
+GLOBAL_QUOTA = limits["globalPreviewQuotaBytes"]
+DISK_RESERVE = limits["diskReserveBytes"]
 ARCHIVE_LIMIT = 100 * 1024**2
+EXTRACTED_LIMIT = 300 * 1024**2
 DAY = 24 * 60 * 60
 RELEASE_AGE = 30 * DAY
 CLOSED_PR_AGE = 7 * DAY
@@ -145,6 +150,34 @@ def has_capacity(incoming, releases, additional):
     ) if grants.is_dir() else 0
     return (tree_bytes(incoming) + tree_bytes(releases) + reserved + additional <= REPOSITORY_QUOTA
             and shutil.disk_usage(incoming).free >= reserved + additional)
+
+
+@contextmanager
+def reserve_disk(incoming_root, releases_root, additional, processing=None):
+    """Account for pending writes across all repositories on the same preview volume."""
+    if incoming_root.stat().st_dev != releases_root.stat().st_dev:
+        raise OSError(errno.ENOSPC, "Preview staging and releases must share the budgeted filesystem")
+    with (incoming_root / ".disk.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reserved = 0
+        for receipt in incoming_root.glob("*/.authorizations/*"):
+            if (receipt / "put").is_file() and not (receipt / "done").is_file():
+                reserved += ARCHIVE_LIMIT
+            if (receipt / "processing").is_file():
+                reserved += ARCHIVE_LIMIT + EXTRACTED_LIMIT
+        if (shutil.disk_usage(incoming_root).free < reserved + additional + DISK_RESERVE
+                or tree_bytes(incoming_root) + tree_bytes(releases_root) + reserved + additional > GLOBAL_QUOTA):
+            raise OSError(errno.ENOSPC, "Global preview storage budget exceeded")
+        if processing is None:
+            # The caller creates its receipt before another upload can reserve disk.
+            yield
+            return
+        processing.touch()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    try:
+        yield
+    finally:
+        processing.unlink(missing_ok=True)
 
 
 def reap_staging(incoming, now):

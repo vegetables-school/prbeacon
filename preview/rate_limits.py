@@ -30,20 +30,30 @@ class RateLimits:
         storage.mkdir(mode=0o700, exist_ok=True)
         self.policy = policy
         self.clock = clock
-        self.lock = threading.Lock()
-        self.db = sqlite3.connect(storage / "counters.sqlite3", check_same_thread=False)
-        self.db.executescript("""
+        self.upload_lock = threading.Lock()
+        self.visit_lock = threading.Lock()
+        self.db = self.open_buckets(storage / "counters.sqlite3", 64 * 1024**2)
+        self.visits = self.open_buckets(storage / "visits.sqlite3", 64 * 1024**2)
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)")
+            self.db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (secrets.token_bytes(32),))
+            self.db.execute("DELETE FROM buckets WHERE scope != 'uploadsPerOwnerDay'")
+        self.secret, = self.db.execute("SELECT secret FROM identity WHERE id = 1").fetchone()
+        self.next_cleanup = {}
+
+    @staticmethod
+    def open_buckets(path, limit):
+        db = sqlite3.connect(path, check_same_thread=False)
+        page_bytes, = db.execute("PRAGMA page_size").fetchone()
+        db.execute(f"PRAGMA max_page_count = {limit // page_bytes}")
+        db.executescript("""
             CREATE TABLE IF NOT EXISTS buckets (
                 scope TEXT, subject TEXT, reset INTEGER, count INTEGER,
                 PRIMARY KEY (scope, subject, reset)
             );
             CREATE INDEX IF NOT EXISTS buckets_reset ON buckets(reset);
-            CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, secret BLOB NOT NULL);
         """)
-        with self.db:
-            self.db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (secrets.token_bytes(32),))
-        self.secret, = self.db.execute("SELECT secret FROM identity WHERE id = 1").fetchone()
-        self.next_cleanup = 0
+        return db
 
     def settings(self):
         try:
@@ -64,41 +74,41 @@ class RateLimits:
         return hmac.new(self.secret, address.packed, hashlib.sha256).hexdigest()
 
     @contextmanager
-    def charge(self, *requests):
+    def charge(self, db, lock, *requests):
         settings = self.settings()
         buckets = [(scope, subject, period, settings[scope]) for scope, subject, period in requests if settings[scope]]
         if not buckets:
             yield
             return
         # The publisher is single-process, with concurrent request threads.
-        with self.lock, self.db:
+        with lock, db:
             now = int(self.clock())
-            if now >= self.next_cleanup:
-                self.db.execute("DELETE FROM buckets WHERE reset <= ?", (now,))
-                self.next_cleanup = now + 300
+            if now >= self.next_cleanup.get(db, 0):
+                db.execute("DELETE FROM buckets WHERE reset <= ?", (now,))
+                self.next_cleanup[db] = now + 300
             retry = 0
             charges = []
             for scope, subject, period, ceiling in buckets:
                 reset = (now // period + 1) * period
                 key = (scope, subject, reset)
-                existing = self.db.execute("SELECT count FROM buckets WHERE scope=? AND subject=? AND reset=?", key).fetchone()
+                existing = db.execute("SELECT count FROM buckets WHERE scope=? AND subject=? AND reset=?", key).fetchone()
                 if existing and existing[0] >= ceiling:
                     retry = max(retry, reset - now)
                 charges.append(key)
             if retry:
                 raise QuotaExceeded(retry)
             yield
-            self.db.executemany("""
+            db.executemany("""
                 INSERT INTO buckets VALUES (?, ?, ?, 1)
                 ON CONFLICT (scope, subject, reset) DO UPDATE SET count = count + 1
             """, charges)
 
     def visit(self, target, ip):
-        return self.charge(("previewPerIpDay", target + ":" + self.ip_key(ip), DAY),
+        return self.charge(self.visits, self.visit_lock, ("previewPerIpDay", target + ":" + self.ip_key(ip), DAY),
                            ("previewPerPrHour", target, 3600))
 
     def upload(self, owner):
-        return self.charge(("uploadsPerOwnerDay", owner, DAY))
+        return self.charge(self.db, self.upload_lock, ("uploadsPerOwnerDay", owner, DAY))
 
 
 def preview_page(releases, root, uri):

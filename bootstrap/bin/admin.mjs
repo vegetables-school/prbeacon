@@ -1,35 +1,30 @@
 import { fork } from 'node:child_process'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { certificateNames, hasConfig, readEnv, replaceFile, stat, validateCertificate } from './config.mjs'
+import { certificateNames, hasConfig, readEnv, validateCertificate } from './config.mjs'
 import { cloudflareStatus, serveRepositoryDomains } from './cloudflare-domains.mjs'
-import { accessVerifier } from './admin-access.mjs'
 import { createAccessLogin, readAccessLogin } from './admin-access-login.mjs'
-import { AccountError, openAdminAccounts } from './admin-accounts.mjs'
-import { inspectCloudflare } from './admin-cloudflare.mjs'
-import { githubAdmin, importedAccess, readAdminSettings, saveAdminSettings } from './admin-setup.mjs'
-import { completeLogin, GitHubLoginUnavailable, startLogin } from './admin-login.mjs'
-import { readOwners } from './owners.mjs'
+import { openAdminAudit } from './admin-audit.mjs'
+import { readRepositories } from './repositories.mjs'
 import { activeConfig } from './deployment.mjs'
 import { hasVerifiedDraftDns, renewalEnabled } from './renewal.mjs'
 import { listPreviews, listProjects, previewHealth, queryPreviewRecords } from './admin-previews.mjs'
 import { readRatePolicy } from './rate-policy.mjs'
 import { monitorResources } from './admin-metrics.mjs'
 import { previewVisits, recentProjectVisits, visitTrend } from './admin-visits.mjs'
-import { activeVersion, configuredReleaseSource, githubReleases, readJson, releaseSource, runningVersion, saveReleaseSource, versionPath } from './releases.mjs'
+import { activeVersion, configuredReleaseSource, githubReleases, readJson, releaseSource, runningVersion, saveRegistryCredentials, saveReleaseSource, versionPath } from './releases.mjs'
 
 const routes = new Set(['save', 'enable-renewal', 'apply', 'restart', 'status', 'manage-preview', 'save-cloudflare', 'save-rate-policy'])
-const sessionAge = 8 * 60 * 60
 const maxFormSize = 192 * 1024
 const workerPath = fileURLToPath(new URL('./admin-worker.mjs', import.meta.url))
 const digest = (text) => createHash('sha256').update(text).digest()
 const uiRoot = fileURLToPath(new URL('../admin-ui/dist/', import.meta.url))
 const moduleRoot = fileURLToPath(new URL('../../', import.meta.url))
-const pages = new Set(['/', '/previews', '/projects', '/settings', '/updates', '/admin-access', '/accounts'])
+const pages = new Set(['/', '/previews', '/projects', '/settings', '/updates', '/audit'])
 const assetTypes = { js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', woff2: 'font/woff2', woff: 'font/woff', ttf: 'font/ttf', png: 'image/png' }
 const policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
@@ -47,9 +42,8 @@ async function readForm(request) {
   return Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')))
 }
 
-export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, certificateEmail, access, fetchAccessKeys,
-  fetchCloudflare, localAuth = process.env.PRBEACON_LOCAL_AUTH,
-  accessLogin = localAuth === 'cloudflare-access' ? readAccessLogin() : undefined, onSetupCode = (code) => console.log('首次设置码：' + code),
+export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAccessKeys,
+  accessLogin = readAccessLogin(),
 }) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('后台端口必须是 1024–65535')
   const resources = monitorResources(directory)
@@ -60,27 +54,14 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
       if (!hasConfig(directory, file)) throw new Error(`压缩包缺少服务文件：${file}`)
     }
   }
-  if (accessLogin && access) throw new Error('SSH + Cloudflare 登录不能与旧的公网后台模式同时启用。')
-  const sshAccess = accessLogin && createAccessLogin({ directory, adminPort: port, config: accessLogin, fetchAccessKeys })
-  const configured = !sshAccess && readAdminSettings(directory, 'admin-auth')
-  const initialAdmin = defaults.allowedUser && defaults.clientId ? defaults : configured
-  const imported = !sshAccess && !access && readAdminSettings(directory, 'admin-public-access')
-  const github = !sshAccess && initialAdmin && githubAdmin(initialAdmin)
-  const remoteGithub = imported?.github ? githubAdmin(imported.github) : github
-  if ((access || imported) && !remoteGithub) throw new Error('公网管理要求配置 GitHub 管理员。')
-  const accounts = !sshAccess && !access && (localAuth === 'authy' || !github ||
-    stat(join(directory, '.local', 'admin-identity', 'admin.sqlite'))) ? openAdminAccounts(directory) : undefined
-  let setupCode = accounts && !accounts.initialized() ? randomBytes(16).toString('hex') : undefined
-  const authyCookie = 'prbeacon_authy_' + port
-  const local = createAuth(undefined, github)
-  let remote = access ? createAuth(access, remoteGithub) : imported ? createAuth(importedAccess(imported), remoteGithub) : undefined
-  let candidate
-  let inspecting = false
+  const access = createAccessLogin({ directory, adminPort: port, config: accessLogin, fetchAccessKeys })
+  const origin = 'http://' + localHost
+  const audit = openAdminAudit(directory)
   const version = runningVersion(moduleRoot)
   const environmentSource = releaseSource()
   let source = configuredReleaseSource(directory)
   let updates = source && githubReleases(source)
-  const canInstall = () => Boolean(source && process.env.PRBEACON_SUPERVISED === '1' && process.connected &&
+  const canInstall = () => Boolean(source && process.env.PRBEACON_SUPERVISED === '1' && process.env.PRBEACON_SIGNED_UPDATES === '1' && process.connected &&
     (process.env.PRBEACON_DYNAMIC_UPDATE_SOURCE === '1' || source.repository.toLowerCase() === environmentSource?.repository.toLowerCase()))
   const candidates = new Map()
   let stableCheck
@@ -109,11 +90,13 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
       return { candidate: null }
     }
     const { tag, sha, message, notes, comparison, publishedAt, commitUrl, compareUrl, aheadBy, behindBy } = candidate
-    const selection = digest(JSON.stringify([repository, tag, sha, candidate.manifestDigest, candidate.bundle, candidate.image])).toString('hex')
+    const selection = digest(JSON.stringify([repository, tag, sha, candidate.manifestDigest, candidate.bundle, candidate.image, candidate.signature])).toString('hex')
     const installed = activeVersion(directory)
-    const installable = !['same', 'behind'].includes(comparison) && ![installed?.current?.tag, installed?.previous?.tag, version?.tag].includes(tag)
+    const signatureStatus = !process.env.PRBEACON_UPDATE_PUBLIC_KEY_FILE ? 'key-missing'
+      : candidate.signature?.size === 64 ? 'available' : 'unsigned'
+    const installable = signatureStatus === 'available' && !['same', 'behind'].includes(comparison) && ![installed?.current?.tag, installed?.previous?.tag, version?.tag].includes(tag)
     candidates.set(channel, { selection, candidate, installable })
-    return { candidate: { tag, sha, message, notes, comparison, publishedAt, commitUrl, compareUrl, aheadBy, behindBy, selection, installable } }
+    return { candidate: { tag, sha, message, notes, comparison, publishedAt, commitUrl, compareUrl, aheadBy, behindBy, selection, installable, signatureStatus } }
   }
 
   function checkStable() {
@@ -124,94 +107,26 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
     return stableCheck
   }
 
-  function createAuth(remoteAccess, admin) {
-    const prefix = remoteAccess ? '__Host-' : ''
-    const auth = {
-      admin, access: remoteAccess, origin: remoteAccess ? 'https://' + remoteAccess.host : 'http://' + localHost,
-      flowCookie: `${prefix}pr_preview_device_${port}`,
-      cookieName: `${prefix}pr_preview_admin_${port}`,
-      sessionFile: join(directory, '.local', `admin-session-${port}${remoteAccess ? '-access' : ''}.json`),
-      accessConfig: remoteAccess ? digest(JSON.stringify(remoteAccess)).toString('hex') : '',
-      verifyAccess: remoteAccess && accessVerifier(remoteAccess, fetchAccessKeys),
-      setCookie: (name, value, age) =>
-        `${name}=${value}; Path=/; HttpOnly; SameSite=${remoteAccess ? 'Strict' : 'Lax'}; Max-Age=${age}${remoteAccess ? '; Secure' : ''}`,
-    }
-    auth.session = admin && readSession(auth)
-    return auth
-  }
-
-  function readSession({ sessionFile, access, accessConfig, admin }) {
-    try {
-      const file = stat(sessionFile)
-      if (!file?.isFile() || (file.mode & 0o077) !== 0 || file.size > 1024) return undefined
-      const stored = JSON.parse(readFileSync(sessionFile, 'utf8'))
-      if (typeof stored.digest !== 'string' || stored.owner !== admin.allowedUser.toLowerCase() || stored.clientId !== admin.clientId ||
-          !Number.isSafeInteger(stored.expires) || stored.expires <= Date.now() ||
-          !/^[0-9a-f]{64}$/.test(stored.digest)) return undefined
-      if (access && (stored.accessConfig !== accessConfig ||
-          typeof stored.subject !== 'string' || !stored.subject || stored.subject.length > 128)) return undefined
-      return { digest: Buffer.from(stored.digest, 'hex'), expires: stored.expires, subject: stored.subject }
-    } catch {
-      return undefined
-    }
-  }
-
-  function saveSession(auth, token, subject, admin) {
-    const next = { digest: digest(token), expires: Date.now() + sessionAge * 1000, subject }
-    mkdirSync(join(directory, '.local'), { recursive: true, mode: 0o700 })
-    replaceFile(auth.sessionFile, JSON.stringify({
-      owner: admin.allowedUser.toLowerCase(), clientId: admin.clientId, accessConfig: auth.accessConfig,
-      subject, expires: next.expires, digest: next.digest.toString('hex'),
-    }) + '\n', 0o600)
-    auth.session = next
-  }
-
   function cookie(request, name) {
     const prefix = `${name}=`
     return (request.headers.cookie || '').split(/;\s*/).find((item) => item.startsWith(prefix))?.slice(prefix.length)
   }
 
-  function signedIn(request, { session, cookieName, admin }, subject) {
-    const token = cookie(request, cookieName)
-    return admin && session && subject === session.subject && Date.now() < session.expires &&
-      token && timingSafeEqual(digest(token), session.digest)
-  }
-
-  function sessionStatus(auth) {
-    return { user: auth.admin.allowedUser, sessionRemainingMs: Math.max(0, auth.session.expires - Date.now()),
-      ...(auth === candidate?.auth ? { pendingPublicActivation: true } : {}) }
-  }
-
-  function loginFlow(request, { pending, flowCookie }, subject) {
-    return pending && subject === pending.subject && pending.expires > Date.now() &&
-      cookie(request, flowCookie) === pending.key ? pending : undefined
-  }
-
-  function flowStatus(flow) {
-    return flow ? { userCode: flow.userCode, expires: flow.expires,
-      retryAfterMs: Math.max(1000, flow.next - Date.now()) } : null
-  }
-
-  function publicStatus(auth) {
-    return {
-      editable: auth === local && !access,
-      ...(auth === local && accounts ? { needsGithub: !github } : {}),
-      enabled: Boolean(remote),
-      host: remote?.access.host,
-      candidate: auth === local && candidate ? {
-        ...candidate.summary, selection: candidate.selection, expiresAt: candidate.expiresAt, verified: Boolean(candidate.verified),
-      } : null,
+  function record(action, target = '', outcome = 'success') {
+    try {
+      audit.record(accessLogin.email, action, target, outcome)
+    } catch {
+      console.error('无法保存后台审计记录。')
     }
   }
 
-  function startJob(action, fields, actor) {
+  function startJob(action, fields) {
     const previewAction = action === 'manage-preview' && /^(?:unpublish|reopen|delete)$/.test(fields.operation) &&
       /^\d{1,20}$/.test(fields.repositoryId) && /^\d{1,10}$/.test(fields.pr)
     const auditAction = previewAction ? 'preview-' + fields.operation : action
     const target = previewAction ? fields.repositoryId + '/PR-' + fields.pr : ''
-    if (accounts) accounts.audit(actor, auditAction, target, 'requested')
+    record(auditAction, target, 'requested')
     const env = { ...process.env }
-    delete env.PR_PREVIEW_ADMIN_CLIENT_ID
     delete env.PRBEACON_RELEASE_TOKEN
     const child = fork(workerPath, [], { env, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
     busy = true
@@ -221,11 +136,7 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
     child.once('close', () => {
       busy = false
       result ??= { message: '后台任务意外停止。', failed: true }
-      if (accounts) {
-        try { accounts.audit(actor, auditAction, target, result.failed ? 'failed' : 'success') } catch {
-          console.error('无法保存后台操作结果。')
-        }
-      }
+      record(auditAction, target, result.failed ? 'failed' : 'success')
     })
     child.send({ action, fields, directory, certificateEmail, port }, (error) => {
       if (error) child.kill()
@@ -234,7 +145,7 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
 
   function dashboard() {
     let env = {}
-    let owners = ''
+    let repositories = ''
     let names = []
     let certificate = false
     let certificateExpiresAt
@@ -247,7 +158,7 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
     try {
       ratePolicy = readRatePolicy(directory)
       env = readEnv(directory)
-      owners = readOwners(directory).map(({ login }) => login).join('\n')
+      repositories = readRepositories(directory).map(({ name }) => name).join('\n')
       if (env.PREVIEW_BASE_DOMAIN && env.PREVIEW_UPLOAD_DOMAIN) names = certificateNames(directory, env)
       if (names.length) {
         dnsVerified = hasVerifiedDraftDns(directory, env)
@@ -275,10 +186,13 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
     return {
       domain: env.PREVIEW_PUBLIC_ROOT_DOMAIN ? env.PREVIEW_ROOT_DOMAIN ?? '' : '',
       previewDomain: env.PREVIEW_PUBLIC_ROOT_DOMAIN || env.PREVIEW_ROOT_DOMAIN || '',
-      owners, names, certificate, certificateExpiresAt, certificateError, dnsVerified, activeDomain, activeNames,
+      repositories, names, certificate, certificateExpiresAt, certificateError, dnsVerified, activeDomain, activeNames,
       result, busy, configError, certificateEmail, ratePolicy,
       renewal: renewalEnabled(directory), cloudflare: cloudflareStatus(directory),
-      updateSource: { repository: source?.repository ?? '', fallback: environmentSource?.repository ?? '' },
+      updateSource: {
+        repository: source?.repository ?? '', fallback: environmentSource?.repository ?? '',
+        ghcrCredentialsConfigured: Boolean(source?.ghcr?.managed || (source?.ghcr?.username && source.ghcr.tokenFile)),
+      },
     }
   }
 
@@ -294,37 +208,18 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
       response.end(content)
     }
     const json = (status, data) => reply(status, JSON.stringify(data), 'application/json')
-    if (candidate?.expiresAt <= Date.now()) candidate = undefined
     const host = request.headers.host
-    const proxied = ['cf-ray', 'cf-connecting-ip', 'cf-access-jwt-assertion', 'x-forwarded-host', 'forwarded']
+    const proxied = ['cf-ray', 'cf-connecting-ip', 'cf-access-jwt-assertion', 'forwarded',
+      'x-forwarded-host', 'x-forwarded-for', 'x-forwarded-proto']
       .some((header) => request.headers[header] !== undefined)
+    if (host !== localHost || proxied) {
+      return json(request.url === '/healthz' ? 404 : 403, { message: 'Invalid host' })
+    }
     if (request.method === 'GET' && request.url === '/healthz') {
-      return host === localHost && (!sshAccess || !proxied)
-        ? json(200, { pid: process.pid, sha: version?.sha ?? null })
-        : json(404, { message: 'Not found' })
+      return json(200, { pid: process.pid, sha: version?.sha ?? null })
     }
-    let auth
-    if (host === localHost && !access && !proxied) auth = local
-    else if (host && host === remote?.access.host) auth = remote
-    else if (host && host === candidate?.auth.access.host) auth = candidate.auth
-    if (!auth) return json(403, { message: 'Invalid host' })
-    const subject = auth.verifyAccess && await auth.verifyAccess(request.headers['cf-access-jwt-assertion'])
-    if (auth.access && !subject) return json(403, { message: '请先通过 Cloudflare Access 验证。' })
-    if (auth !== local && auth !== remote && auth !== candidate?.auth) return json(403, { message: '公网验证已失效。' })
-    const { origin, flowCookie, cookieName, setCookie } = auth
-    const verifying = auth === candidate?.auth
-    const authy = auth === local && accounts
-    const authyToken = authy && cookie(request, authyCookie)
-    const localSession = authy && accounts.session(authyToken)
-    const accessCookie = sshAccess && cookie(request, sshAccess.sessionCookie)
-    const authorized = () => {
-      if (sshAccess) return sshAccess.signedIn(accessCookie)
-      return authy ? accounts.session(authyToken) : signedIn(request, auth, subject)
-    }
-    const role = authy ? localSession?.role : 'owner'
-    const actor = sshAccess ? accessLogin.email : authy ? localSession?.name : auth.admin?.allowedUser
-    const authySession = ({ name, role, expires }) => ({ user: name, role, sessionRemainingMs: Math.max(0, expires - Date.now()) })
-    const setAuthyCookie = (value, age) => `${authyCookie}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}`
+    const accessCookie = cookie(request, access.sessionCookie)
+    const authorized = () => access.signedIn(accessCookie)
 
     if (!request.url?.startsWith('/') || request.url.startsWith('//')) return json(400, { message: 'Invalid request target' })
     let url
@@ -346,27 +241,25 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
           return reply(index ? 503 : 404, index ? '请先构建管理界面。' : 'Not found', 'text/plain')
         }
       }
-      if (url.pathname === '/api/session') {
-        if (sshAccess) return json(200, sshAccess.status(accessCookie))
-        if (authy) return json(200, { method: 'authy', setup: !accounts.initialized(), ...(localSession ? authySession(localSession) : {}) })
-        const login = signedIn(request, auth, subject) ? sessionStatus(auth) : { flow: flowStatus(loginFlow(request, auth, subject)) }
-        return json(200, { ...login, ...(auth.access ? { access: 'cloudflare' } : {}) })
-      }
+      if (url.pathname === '/api/session') return json(200, access.status(accessCookie))
       if (!authorized()) return json(401, { message: '请先登录管理后台。' })
-      if (verifying) return json(403, { message: '请回到本机后台启用公网管理。' })
-      if (url.pathname === '/api/accounts') {
-        if (!authy || role !== 'owner') return json(403, { message: '请使用本机所有者账号管理用户。' })
-        return json(200, { users: accounts.users(), events: accounts.events({
-          actor: url.searchParams.get('actor')?.trim() ?? '',
-          action: url.searchParams.get('action') ?? '',
-          outcome: url.searchParams.get('outcome') ?? '',
-        }) })
+      if (url.pathname === '/api/audit') {
+        try {
+          return json(200, { events: audit.events({
+            actor: url.searchParams.get('actor')?.trim() ?? '',
+            action: url.searchParams.get('action') ?? '',
+            outcome: url.searchParams.get('outcome') ?? '',
+          }) })
+        } catch {
+          return json(500, { message: '无法读取审计记录。' })
+        }
       }
-      if (url.pathname === '/api/admin-access' && !sshAccess) return json(200, publicStatus(auth))
       if (url.pathname === '/api/updates/status') return json(200, { status: updateResult(), scheduler: canInstall() })
       if (url.pathname === '/api/updates') {
         return json(200, {
           current: version, configured: Boolean(updates), repository: source?.repository ?? null,
+          ghcrCredentialsConfigured: Boolean(source?.ghcr?.managed || (source?.ghcr?.username && source.ghcr.tokenFile)),
+          canConfigureGhcr: Boolean(source),
           canInstall: canInstall(), status: updateResult(),
           stable: updates ? await checkStable() : null,
         })
@@ -461,188 +354,34 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
     if (request.headers.origin !== origin) return json(403, { message: 'Invalid origin' })
     try {
       const path = url.pathname.slice(1)
-      if (authy && path.startsWith('api/authy/')) {
-        const fields = await readForm(request)
-        const { name, code, ticket, invitation } = fields
-        if (path === 'api/authy/enroll') {
-          const authorizedSetup = setupCode && timingSafeEqual(digest(fields.setupCode?.trim() ?? ''), digest(setupCode))
-          if (!accounts.initialized() && !authorizedSetup) return json(403, { message: '设置码不正确，请查看服务器启动日志。' })
-          return json(200, accounts.enroll(name, invitation, authorizedSetup))
-        }
-        if (path === 'api/authy/recover') {
-          const enrollment = accounts.recovery(name, code?.trim().toLowerCase())
-          return enrollment ? json(200, enrollment) : json(401, { message: '用户名或恢复码不正确。' })
-        }
-        if (path === 'api/authy/login' || path === 'api/authy/confirm') {
-          const login = path.endsWith('/login') ? accounts.login(name, code?.trim()) : accounts.confirm(ticket, code?.trim())
-          if (!login) return json(401, { message: '动态码无效、已使用或账号不可用。' })
-          setupCode = undefined
-          const session = accounts.session(login.token)
-          response.setHeader('Set-Cookie', setAuthyCookie(login.token, Math.ceil((session.expires - Date.now()) / 1000)))
-          return json(200, { ...authySession(session), recoveryCodes: login.recoveryCodes })
-        }
-        return json(404, { message: 'Not found' })
-      }
-      if (sshAccess && path === 'api/access/complete') {
+      if (path === 'api/access/complete') {
         const { proof } = await readForm(request)
-        const cookies = sshAccess.complete(cookie(request, sshAccess.flowCookie), proof)
+        const cookies = access.complete(cookie(request, access.flowCookie), proof)
         if (!cookies) return json(403, { message: '登录确认无效或已过期，请重新发起 Cloudflare 登录。' })
         response.setHeader('Set-Cookie', cookies)
+        record('login')
         return json(200, {})
       }
       if (path === 'login') {
-        if (sshAccess) {
-          if (authorized()) return json(200, sshAccess.status(accessCookie))
-          const flow = sshAccess.begin(cookie(request, sshAccess.flowCookie))
-          if (!flow) return json(429, { message: '当前登录请求过多，请稍后再试。' })
-          response.setHeader('Set-Cookie', flow.cookie)
-          return json(200, { url: flow.url })
-        }
-        if (!auth.admin || authy) return json(403, { message: '请使用当前管理入口的登录方式。' })
-        if (signedIn(request, auth, subject)) return json(200, sessionStatus(auth))
-        const flow = loginFlow(request, auth, subject)
-        if (flow) return json(200, { flow: flowStatus(flow) })
-        const admin = auth.admin
-        if (auth.starting || auth.pending?.expires > Date.now()) {
-          return json(409, { message: '已有一个授权正在进行，请使用原浏览器或等待验证码过期。' })
-        }
-        auth.starting = true
-        try {
-          auth.pending = { ...await startLogin(admin.clientId), subject, admin }
-        } catch (error) {
-          return json(502, { message: error instanceof GitHubLoginUnavailable ? '暂时无法连接 GitHub，请稍后重试。' : error.message })
-        } finally {
-          auth.starting = false
-        }
-        const age = Math.ceil((auth.pending.expires - Date.now()) / 1000)
-        response.setHeader('Set-Cookie', setCookie(flowCookie, auth.pending.key, age))
-        return json(200, { flow: flowStatus(auth.pending) })
-      }
-      if (path === 'complete-login') {
-        if (!auth.admin || authy) return json(403, { message: '请使用当前管理入口的登录方式。' })
-        const expiredMessage = '验证码已过期，请重新发起 GitHub 登录。'
-        if (signedIn(request, auth, subject)) return json(200, sessionStatus(auth))
-        const flow = loginFlow(request, auth, subject)
-        if (!flow) return json(401, { message: expiredMessage })
-        let identity
-        try {
-          identity = await completeLogin(flow.admin.clientId, flow)
-        } catch (error) {
-          if (auth.pending !== flow || flow.expires <= Date.now()) return json(401, { message: expiredMessage })
-          if (error instanceof GitHubLoginUnavailable) {
-            return json(202, { retryAfterMs: Math.max(1000, flow.next - Date.now()), message: error.message })
-          }
-          auth.pending = undefined
-          return json(422, { message: error.message })
-        }
-        if (auth.pending !== flow || flow.expires <= Date.now() ||
-            (verifying && (auth !== candidate?.auth || candidate.expiresAt <= Date.now()))) {
-          return json(401, { message: expiredMessage })
-        }
-        if (identity.wait) return json(202, { retryAfterMs: Math.max(1000, flow.next - Date.now()) })
-        auth.pending = undefined
-        const expired = setCookie(flowCookie, '', 0)
-        response.setHeader('Set-Cookie', expired)
-        if (identity.user?.toLowerCase() !== flow.admin.allowedUser.toLowerCase()) {
-          return json(403, { message: '该 GitHub 账号没有管理权限或已拒绝授权。' })
-        }
-        const token = randomBytes(32).toString('base64url')
-        try {
-          saveSession(auth, token, subject, flow.admin)
-          if (verifying) candidate.verified = true
-        } catch {
-          return json(503, { message: '后台无法保存登录会话，请稍后重试。' })
-        }
-        response.setHeader('Set-Cookie', [expired, setCookie(cookieName, token, sessionAge)])
-        return json(200, sessionStatus(auth))
+        if (authorized()) return json(200, access.status(accessCookie))
+        const flow = access.begin(cookie(request, access.flowCookie))
+        if (!flow) return json(429, { message: '当前登录请求过多，请稍后再试。' })
+        response.setHeader('Set-Cookie', flow.cookie)
+        return json(200, { url: flow.url })
       }
       if (!authorized()) return json(401, { message: '请先登录管理后台。' })
-      if (verifying) return json(403, { message: '请回到本机后台启用公网管理。' })
-      if (role !== 'owner' && !['logout', 'api/manage-preview'].includes(path)) {
-        return json(403, { message: '此操作需要后台所有者权限。' })
-      }
-      if (path === 'api/accounts/invite' || path === 'api/accounts/disable') {
-        if (!authy) return json(403, { message: '请使用本机所有者账号管理用户。' })
-        const { name, ownerCode } = await readForm(request)
-        if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
-        if (path.endsWith('/invite')) return json(200, accounts.invite(authyToken, ownerCode?.trim(), name))
-        accounts.disable(authyToken, ownerCode?.trim(), name)
-        return json(200, {})
-      }
-      if (path.startsWith('api/admin-access/')) {
-        if (sshAccess || auth !== local || access) return json(403, { message: '当前管理入口不允许启用公网后台。' })
-        if (path === 'api/admin-access/import') {
-          const { host: name, token, githubUser, githubClientId } = await readForm(request)
-          if (remote || inspecting) return json(409, { message: '公网管理已启用或正在读取配置。' })
-          candidate = undefined
-          inspecting = true
-          try {
-            const admin = github || githubAdmin({ allowedUser: githubUser?.trim(), clientId: githubClientId?.trim() })
-            const inspected = await inspectCloudflare({ host: name ?? '', token: token ?? '', port }, fetchCloudflare)
-            if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
-            const candidateAuth = createAuth(inspected.access, admin)
-            candidateAuth.session = undefined
-            candidate = { ...inspected, auth: candidateAuth, selection: randomBytes(16).toString('hex') }
-            return json(200, publicStatus(auth))
-          } catch (error) {
-            return json(422, { message: error instanceof RangeError ? error.message : '无法读取 Cloudflare 配置。' })
-          } finally {
-            inspecting = false
-          }
-        }
-        if (path === 'api/admin-access/enable') {
-          const fields = authy ? await readForm(request) : {}
-          if (!candidate?.verified || candidate.expiresAt <= Date.now() ||
-              candidate.auth.session?.expires <= Date.now()) {
-            return json(409, { message: '请先在管理域名完成证书、Cloudflare MFA 和 GitHub 登录验证。' })
-          }
-          if (authy && fields.selection !== candidate.selection) return json(409, { message: '公网验证配置已变更，请重新检查。' })
-          const { host, issuer, audience, email } = candidate.access
-          if (authy) accounts.authorizeOwner(authyToken, fields.ownerCode?.trim())
-          try {
-            if (accounts) accounts.audit(actor, 'enable-public-admin', host, 'requested')
-            saveAdminSettings(directory, 'admin-public-access', { host, team: new URL(issuer).hostname, audience, email,
-              ...(!github ? { github: candidate.auth.admin } : {}) })
-          } catch {
-            return json(503, { message: '无法保存公网管理配置。' })
-          }
-          remote = candidate.auth
-          candidate = undefined
-          return json(200, publicStatus(auth))
-        }
-        if (path === 'api/admin-access/cancel') {
-          if (inspecting) return json(409, { message: '请等待配置读取完成。' })
-          candidate = undefined
-          return json(200, publicStatus(auth))
-        }
-      }
       if (path === 'logout') {
-        if (sshAccess) {
-          response.setHeader('Set-Cookie', sshAccess.logout(cookie(request, sshAccess.flowCookie)))
-          return json(200, {})
-        }
-        if (authy) {
-          accounts.logout(authyToken)
-          response.setHeader('Set-Cookie', setAuthyCookie('', 0))
-          return json(200, {})
-        }
-        try {
-          rmSync(auth.sessionFile, { force: true })
-        } catch {
-          return json(503, { message: '后台无法清除登录会话，请稍后重试。' })
-        }
-        auth.session = undefined
-        response.setHeader('Set-Cookie', setCookie(cookieName, '', 0))
+        response.setHeader('Set-Cookie', access.logout(cookie(request, access.flowCookie)))
+        record('logout')
         return json(200, {})
       }
       if (path === 'api/updates/source') {
+        const { repository } = await readForm(request)
         if (updateResult()?.phase === 'running') return json(409, { message: '版本更新正在运行。' })
-        const { repository, ownerCode } = await readForm(request)
         if (typeof repository !== 'string') return json(400, { message: '请填写 GitHub 仓库 OWNER/REPO。' })
         if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
-        if (authy) accounts.authorizeOwner(authyToken, ownerCode?.trim())
         try {
-          if (accounts) accounts.audit(actor, 'update-release-source', '', 'requested')
+          record('update-release-source', repository, 'requested')
           saveReleaseSource(directory, repository)
           source = configuredReleaseSource(directory)
           updates = source && githubReleases(source)
@@ -654,6 +393,24 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
           return json(500, { message: '无法保存更新源。' })
         }
       }
+      if (path === 'api/updates/ghcr-credentials') {
+        const { repository, username, token } = await readForm(request)
+        if (!source || repository !== source.repository) return json(409, { message: '更新源已变更，请刷新页面后重试。' })
+        if (updateResult()?.phase === 'running') return json(409, { message: '版本更新正在运行。' })
+        if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
+        try {
+          record('update-ghcr-credentials', repository, 'requested')
+          saveRegistryCredentials(directory, repository, username?.trim(), token?.trim())
+          source = configuredReleaseSource(directory)
+          updates = githubReleases(source)
+          candidates.delete('preview')
+          stableCheck = undefined
+          return json(200, { ghcrCredentialsConfigured: true })
+        } catch (error) {
+          if (error instanceof RangeError) return json(400, { message: error.message })
+          return json(500, { message: '无法保存 GHCR 读取凭据。' })
+        }
+      }
       if (path === 'api/updates/check-preview' || path === 'api/updates/install') {
         if (!updates) return json(409, { message: '请先为服务配置发布仓库。' })
         if (path.endsWith('check-preview')) {
@@ -663,30 +420,25 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
             return json(502, { message: error.message })
           }
         }
-        const { channel, selection, ownerCode } = await readForm(request)
+        const { channel, selection } = await readForm(request)
         const available = candidates.get(channel)
         if (!canInstall() || !available?.installable || available.selection !== selection) {
           return json(409, { message: '候选版本已失效，或后台未以支持更新的方式启动。' })
         }
         if (busy || updateResult()?.phase === 'running') return json(409, { message: '已有后台任务正在运行。' })
         if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
-        if (authy) accounts.authorizeOwner(authyToken, ownerCode?.trim())
-        if (accounts) accounts.audit(actor, 'install-version', available.candidate.tag, 'requested')
+        record('install-version', available.candidate.tag, 'requested')
         submittedAt = Date.now()
         process.send({ install: { ...available.candidate, repository: source.repository } })
         return json(202, { busy: true })
       }
       if (!path.startsWith('api/') || !routes.has(path.slice(4))) return json(404, { message: 'Not found' })
-      const { ownerCode, ...fields } = await readForm(request)
-      const permanentDeletion = path === 'api/manage-preview' && fields.operation === 'delete'
-      if (permanentDeletion && role !== 'owner') return json(403, { message: '永久删除需要后台所有者权限。' })
+      const fields = await readForm(request)
       if (busy || updateResult()?.phase === 'running') return json(409, { message: '后台任务正在运行，请稍后重试。' })
       if (!authorized()) return json(401, { message: '登录已失效，请重新登录。' })
-      if (permanentDeletion && authy) accounts.authorizeOwner(authyToken, ownerCode?.trim())
-      startJob(path.slice(4), fields, actor)
+      startJob(path.slice(4), fields)
       return json(202, { busy: true })
-    } catch (error) {
-      if (error instanceof AccountError) return json(error.status, { message: error.message })
+    } catch {
       return json(400, { message: '无法处理请求，请检查输入后重试。' })
     }
   })
@@ -695,25 +447,20 @@ export function serveAdmin({ directory, port, bundle, oauth: defaults = {}, cert
   sampler.unref()
   server.once('close', () => {
     clearInterval(sampler)
-    accounts?.close()
+    audit.close()
   })
   server.on('error', (error) => {
     console.error(`管理后台启动失败：${error.message}`)
     process.exitCode = 1
   })
-  const listenAdmin = () => server.listen(port, '127.0.0.1', () => {
-    const closeDomains = serveRepositoryDomains(directory, certificateEmail)
-    server.once('close', closeDomains)
-    console.log('管理后台 ' + (access ? remote.origin : local.origin))
-    if (setupCode) onSetupCode(setupCode)
+  access.callback.on('error', (error) => server.emit('error', error))
+  server.on('error', () => access.callback.close())
+  server.once('close', () => access.callback.close())
+  access.callback.listen(accessLogin.port, '127.0.0.1', () => {
+    server.listen(port, '127.0.0.1', () => {
+      server.once('close', serveRepositoryDomains(directory, certificateEmail))
+      console.log('管理后台 ' + origin)
+    })
   })
-  if (sshAccess) {
-    sshAccess.callback.on('error', (error) => server.emit('error', error))
-    server.on('error', () => sshAccess.callback.close())
-    server.once('close', () => sshAccess.callback.close())
-    sshAccess.callback.listen(accessLogin.port, '127.0.0.1', listenAdmin)
-  } else {
-    listenAdmin()
-  }
   return server
 }

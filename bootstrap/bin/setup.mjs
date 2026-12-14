@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { hasConfig, stat } from './config.mjs'
 import { activeConfig, serviceCommand } from './deployment.mjs'
-import { run } from './runtime.mjs'
+import { assertRootlessDocker, rootlessEnabled, run } from './runtime.mjs'
 
 function adminUrl(port) {
   if (!/^\d{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
@@ -45,6 +45,23 @@ export async function diagnose(directory, port) {
   for (const [name, command, args] of [['Docker Compose', 'docker', ['compose', 'version']], ['flock', 'flock', ['--version']]]) {
     const ready = available(command, args)
     checks.push({ state: ready ? 'OK' : 'WARN', name, message: ready ? '已安装' : '未检测到，公开发布或后台升级可能不可用。' })
+  }
+  if (rootlessEnabled()) {
+    try {
+      assertRootlessDocker()
+      checks.push({ state: 'OK', name: 'Docker 守护进程权限', message: '已核实专用 Rootless socket，rootful socket 不可写。' })
+    } catch (error) {
+      checks.push({ state: 'FAIL', name: 'Docker 守护进程权限', message: error.message })
+    }
+  }
+  const engine = !rootlessEnabled() && spawnSync('docker', ['info', '--format', '{{range .SecurityOptions}}{{println .}}{{end}}'],
+    { encoding: 'utf8', timeout: 3000 })
+  if (engine?.status === 0) {
+    const rootless = engine.stdout.split(/\r?\n/).includes('name=rootless')
+    checks.push({
+      state: rootless ? 'OK' : 'WARN', name: 'Docker 守护进程权限',
+      message: rootless ? '已启用 Rootless Docker。' : '后台可访问 rootful Docker。此权限可控制 Docker 所在宿主机。',
+    })
   }
   const healthy = await adminReady(url)
   checks.push({ state: healthy ? 'OK' : 'FAIL', name: '本机后台', message: healthy ? `${url} 可访问` : `${url}/healthz 未通过` })

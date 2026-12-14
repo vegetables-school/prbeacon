@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { activeVersion, configuredReleaseSource, githubReleases, imageName, readJson, releaseDirectory, saveReleaseSource, validateVersion, versionPath } from '../bin/releases.mjs'
-import { activateRelease, downloadAsset, recoverInterruptedUpdate, stageRelease } from '../bin/update-install.mjs'
+import { activeVersion, configuredReleaseSource, githubReleases, imageName, readJson, releaseDirectory, saveRegistryCredentials, saveReleaseSource, validateVersion, versionPath } from '../bin/releases.mjs'
+import { activateRelease, downloadAsset, recoverInterruptedUpdate, releaseSignaturePayload, stageRelease } from '../bin/update-install.mjs'
 
 const sha = 'a'.repeat(40)
 const oldSha = 'b'.repeat(40)
@@ -44,6 +44,26 @@ test('persists a repository override without sending the original repository tok
   saveReleaseSource(root, '')
   assert.deepEqual(configuredReleaseSource(root, env), { repository: 'sample/prbeacon', token: 'fixture' })
   assert.equal(configuredReleaseSource(root, {}), null)
+})
+
+test('scopes private GHCR credentials to the configured release repository', (t) => {
+  const root = temporary(t)
+  const ghcr = { username: 'package-reader', tokenFile: join(root, 'ghcr.token') }
+  const env = {
+    PRBEACON_RELEASE_REPOSITORY: 'sample/prbeacon',
+    PRBEACON_GHCR_USERNAME: ghcr.username, PRBEACON_GHCR_TOKEN_FILE: ghcr.tokenFile,
+  }
+  assert.deepEqual(configuredReleaseSource(root, env).ghcr, ghcr)
+  saveReleaseSource(root, 'Sample/PRBeacon')
+  assert.deepEqual(configuredReleaseSource(root, env).ghcr, ghcr)
+  saveRegistryCredentials(root, 'Sample/PRBeacon', 'fixture-reader', 'ghp_fixture')
+  const managed = configuredReleaseSource(root, env).ghcr
+  assert.equal(managed.managed, true)
+  assert.notEqual(managed.tokenFile, ghcr.tokenFile)
+  saveReleaseSource(root, 'another/prbeacon')
+  assert.equal(configuredReleaseSource(root, env).ghcr, undefined)
+  saveReleaseSource(root, '')
+  assert.deepEqual(configuredReleaseSource(root, env).ghcr, managed)
 })
 
 test('distinguishes a denied GHCR pull from an absent preview build', async () => {
@@ -112,6 +132,72 @@ test('reads formal releases and GHCR previews using separate credentials and fix
   assert.equal(requests.includes('releases'), false)
   badDigest = true
   await assert.rejects(source.latest('preview', oldVersion), /校验不一致/)
+})
+
+test('authenticates private GHCR reads, reloads rotated credentials and reports errors without exposing secrets', async (t) => {
+  const root = temporary(t)
+  const tokenFile = join(root, 'ghcr.token')
+  const account = 'package-reader'
+  const secret = 'ghp_fixture'
+  let expected = secret
+  let exchanges = 0
+  writeFileSync(tokenFile, secret + '\n', { mode: 0o600 })
+  const payload = Buffer.from('private bundle')
+  const manifest = JSON.stringify({
+    schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    artifactType: 'application/vnd.prbeacon.preview.v1',
+    annotations: { 'org.opencontainers.image.revision': sha },
+    layers: ['prbeacon-server.tar.gz', 'prbeacon-publisher-linux-amd64.tar.gz'].map((name) => ({
+      digest: 'sha256:' + sha256(payload), size: payload.length,
+      annotations: { 'org.opencontainers.image.title': name },
+    })),
+  })
+  const source = githubReleases({ repository: 'sample/prbeacon', token: 'release-api-only',
+    ghcr: { username: account, tokenFile } }, {
+    arch: 'x64',
+    request: async (url, options) => {
+      const address = new URL(url)
+      const authorization = options.headers.Authorization
+      if (address.hostname === 'api.github.com') {
+        assert.equal(authorization, 'Bearer release-api-only')
+        return new Response('', { status: 404 })
+      }
+      assert.equal(address.hostname, 'ghcr.io')
+      if (address.pathname === '/token') {
+        assert.equal(options.redirect, 'error')
+        assert.equal(address.searchParams.get('scope'), 'repository:sample/prbeacon:pull')
+        exchanges++
+        return authorization === 'Basic ' + Buffer.from(account + ':' + expected).toString('base64')
+          ? Response.json({ token: 'short-lived-registry-token' })
+          : new Response(secret, { status: 403 })
+      }
+      assert.equal(authorization, 'Bearer short-lived-registry-token')
+      if (address.pathname.endsWith('/manifests/preview')) {
+        return new Response(manifest, { headers: { 'docker-content-digest': 'sha256:' + sha256(manifest) } })
+      }
+      assert.equal(address.pathname, '/v2/sample/prbeacon/blobs/sha256:' + sha256(payload))
+      return new Response(payload)
+    },
+  })
+  assert.equal(await source.latest('stable'), null)
+  const candidate = await source.latest('preview')
+  assert.equal(candidate.tag, preview.tag)
+  await downloadAsset(source, candidate.bundle, join(root, 'downloaded'))
+  assert.deepEqual(readFileSync(join(root, 'downloaded')), payload)
+  assert.equal(exchanges, 1)
+
+  expected = 'ghp_rotated'
+  await assert.rejects(source.latest('preview'), (error) =>
+    /HTTP 403.*read:packages/.test(error.message) && !error.message.includes(secret))
+  writeFileSync(tokenFile, expected)
+  assert.equal((await source.latest('preview')).sha, sha)
+  assert.equal(exchanges, 3)
+  chmodSync(tokenFile, 0o644)
+  await assert.rejects(source.latest('preview'), /无法读取 GHCR 令牌文件/)
+  rmSync(tokenFile)
+  symlinkSync(join(root, 'downloaded'), tokenFile)
+  await assert.rejects(source.latest('preview'), /无法读取 GHCR 令牌文件/)
+  assert.equal(exchanges, 3)
 })
 
 test('lists the newest matching PR installation archive and excludes stale or expired builds', async () => {
@@ -183,15 +269,23 @@ test('stages a matching bundle and publisher image and rejects a mismatched comm
   execFileSync('tar', ['-czf', archive, '-C', input, ...paths, 'prbeacon-version.json'])
   const files = { 1: readFileSync(archive), 2: Buffer.from('image fixture') }
   const asset = (id) => ({ id, size: files[id].length, digest: sha256(files[id]) })
-  const source = { asset: async ({ id }) => new Response(files[id]) }
+  const repository = 'example-org/prbeacon'
+  const source = { repository, asset: async ({ id }) => new Response(files[id]) }
   const previousPath = process.env.PATH
   t.after(() => { process.env.PATH = previousPath })
   writeFileSync(join(root, 'docker'), '#!/bin/sh\nif [ "$1" = load ]; then printf "Loaded image: %s\\n" "' +
     imageName(stable.tag) + '"; fi\n', { mode: 0o700 })
   process.env.PATH = root + ':' + previousPath
   const candidate = { ...stable, bundle: asset(1), image: asset(2) }
-  await assert.rejects(stageRelease(root, source, { ...candidate, sha: oldSha }), /与选中的提交不一致/)
-  await stageRelease(root, source, candidate)
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const keyFile = join(root, 'release.pub')
+  writeFileSync(keyFile, publicKey.export({ type: 'spki', format: 'pem' }))
+  files[3] = sign(null, releaseSignaturePayload(repository, candidate), privateKey)
+  candidate.signature = asset(3)
+  await assert.rejects(stageRelease(root, source, { ...candidate, signature: undefined }, keyFile), /缺少.*签名/)
+  await assert.rejects(stageRelease(root, { ...source, repository: 'other/repo' }, candidate, keyFile), /签名无效/)
+  await assert.rejects(stageRelease(root, source, { ...candidate, sha: oldSha }, keyFile), /签名无效/)
+  await stageRelease(root, source, candidate, keyFile)
   assert.deepEqual(readJson(join(releaseDirectory(root, stable.tag), 'prbeacon-version.json')), { ...stable, publisherUpdateProtocol: 1 })
   assert.equal(activeVersion(root), null)
 })

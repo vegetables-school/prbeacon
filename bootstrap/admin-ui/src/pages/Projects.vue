@@ -5,7 +5,6 @@ import { api } from '../api'
 import { formatBytes, formatTime } from '../format'
 import PreviewTable from './PreviewTable.vue'
 
-const props = defineProps({ accessRole: String, authMethod: String })
 const emit = defineEmits(['unauthorized'])
 const projects = ref([])
 const loading = ref(false)
@@ -95,12 +94,11 @@ onMounted(refresh)
         <template #activity="{ row }">{{ formatTime(row.lastActivityAt) }}</template>
         <template #expandedRow="{ row }">
           <PreviewTable v-if="expanded === row.repositoryId" :key="row.repositoryId" :repository-id="row.repositoryId"
-            :access-role="props.accessRole" :auth-method="props.authMethod"
             @changed="refresh" @unauthorized="emit('unauthorized')" />
         </template>
         <template #empty>
           <t-empty :description="error ? '仓库列表加载失败' : projects.length ? '没有符合搜索条件的仓库' : '首次发布 PR 预览后，仓库会自动出现在这里'">
-            <template v-if="props.accessRole === 'owner' && !loading && !error && !projects.length" #action>
+            <template v-if="!loading && !error && !projects.length" #action>
               <t-button href="/settings" variant="outline" size="small">打开发布配置</t-button>
             </template>
           </t-empty>

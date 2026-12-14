@@ -4,19 +4,20 @@ import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
-import { accessVerifier, readAdminAccess } from '../bin/admin-access.mjs'
+import { accessIdentityVerifier, readAccessConfig } from '../bin/admin-access.mjs'
 import { readAccessLogin } from '../bin/admin-access-login.mjs'
 import { serveAdmin } from '../bin/admin.mjs'
+import { saveReleaseSource } from '../bin/releases.mjs'
 
-const access = readAdminAccess({
-  PRBEACON_ADMIN_HOST: 'admin.example.test',
-  PRBEACON_ACCESS_TEAM: 'example.cloudflareaccess.com',
-  PRBEACON_ACCESS_AUD: '1'.repeat(64),
-  PRBEACON_ACCESS_EMAIL: 'owner@example.test',
+const access = readAccessConfig({
+  PRBEACON_ACCESS_LOGIN_HOST: 'admin.example.test',
+  PRBEACON_ACCESS_LOGIN_TEAM: 'example.cloudflareaccess.com',
+  PRBEACON_ACCESS_LOGIN_AUD: '1'.repeat(64),
+  PRBEACON_ACCESS_LOGIN_EMAIL: 'owner@example.test',
 })
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' }
@@ -35,14 +36,14 @@ const token = (changes = {}, header = {}) => {
 }
 
 test('rejects partial configuration, other applications, expired and forged assertions', async () => {
-  assert.equal(readAdminAccess({}), undefined)
-  assert.throws(() => readAdminAccess({ PRBEACON_ADMIN_HOST: 'admin.example.test' }), /应用 AUD/)
+  assert.throws(() => readAccessConfig({}), /应用 AUD/)
+  assert.throws(() => readAccessConfig({ PRBEACON_ACCESS_LOGIN_HOST: 'admin.example.test' }), /应用 AUD/)
   let fetched = 0
-  const verify = accessVerifier(access, async (url) => {
+  const verify = accessIdentityVerifier(access, async (url) => {
     fetched++
     return keys(url)
   })
-  assert.equal(await verify(token()), 'owner-id')
+  assert.equal((await verify(token())).subject, 'owner-id')
   const wrongClaims = [
     { email: 'another@example.test' }, { aud: ['0'.repeat(64)] }, { iss: 'https://another.cloudflareaccess.com' },
     { exp: 1 }, { nbf: Math.floor(Date.now() / 1000) + 600 }, { type: 'org' }, { sub: '' },
@@ -62,144 +63,9 @@ async function sparePort() {
   return port
 }
 
-test('requires Access and the allowed GitHub user, blocks sibling-origin posts and binds cookies to the Access user', async (t) => {
-  const directory = await mkdtemp('/tmp/prbeacon-access-')
-  const port = await sparePort()
-  let githubUser = 'wrong-user'
-  let tokenRequests = 0
-  let failProfile = false
-  let timestampOffset = 0
-  const now = Date.now
-  t.mock.method(Date, 'now', () => now() + timestampOffset)
-  t.mock.method(globalThis, 'fetch', async (url) => {
-    if (url === 'https://github.com/login/device/code') {
-      return Response.json({ device_code: 'device', user_code: 'TEST-123', interval: 1, expires_in: 60 })
-    }
-    if (url === 'https://github.com/login/oauth/access_token') {
-      tokenRequests++
-      return Response.json({ access_token: 'fixture' })
-    }
-    assert.equal(url, 'https://api.github.com/user')
-    if (failProfile) return new Response(null, { status: 503 })
-    return Response.json({ login: githubUser })
-  })
-  const startServer = () => serveAdmin({
-    directory, port, oauth: { clientId: 'fixture', allowedUser: 'owner-github' }, access, fetchAccessKeys: keys,
-  })
-  let server = startServer()
-  t.after(async () => {
-    await new Promise((resolve) => server.close(resolve))
-    await rm(directory, { recursive: true, force: true })
-  })
-  await once(server, 'listening')
-  const call = (path, headers, method = 'GET', body) => new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port, path, headers, method, agent: false }, (res) => {
-      let body = ''
-      res.setEncoding('utf8')
-      res.on('data', (chunk) => { body += chunk })
-      res.on('end', () => resolve({ status: res.statusCode, cookies: res.headers['set-cookie'], body }))
-    })
-    req.on('error', reject)
-    req.end(body)
-  })
-  const remote = { host: access.host, origin: `https://${access.host}`, 'cf-access-jwt-assertion': token() }
-  assert.equal((await call('/healthz')).status, 200)
-  assert.equal((await call('/healthz', remote)).status, 404)
-  assert.equal((await call('/api/config')).status, 403)
-  assert.equal((await call('/api/config', { host: access.host, 'cf-access-authenticated-user-email': access.email })).status, 403)
-  assert.equal((await call('/api/config', remote)).status, 401)
-  assert.equal((await call('/api/previews?repository=101', remote)).status, 401)
-  assert.equal((await call('/api/updates/source', remote, 'POST')).status, 401)
-  assert.equal((await call('/api/save-rate-policy', remote, 'POST')).status, 401)
-  assert.deepEqual(JSON.parse((await call('/api/session', remote)).body), { access: 'cloudflare', flow: null })
-  assert.equal((await call('/login', { ...remote, origin: 'https://preview.example.test' }, 'POST')).status, 403)
-
-  async function beginLogin() {
-    const start = await call('/login', remote, 'POST')
-    assert.equal(start.status, 200)
-    assert.match(start.cookies[0], /^__Host-.*; Path=\/; HttpOnly; SameSite=Strict; Max-Age=\d+; Secure$/)
-    const headers = { ...remote, cookie: start.cookies[0].split(';')[0] }
-    assert.equal(JSON.parse((await call('/api/session', headers)).body).flow.userCode, 'TEST-123')
-    timestampOffset += 1000
-    return headers
-  }
-  const complete = (headers) => call('/complete-login', headers, 'POST')
-
-  const denied = await complete(await beginLogin())
-  assert.equal(denied.status, 403)
-  assert.equal(denied.cookies.length, 1)
-  assert.match(denied.cookies[0], /Max-Age=0/)
-  githubUser = 'owner-github'
-  const flow = await beginLogin()
-  failProfile = true
-  const pending = await complete(flow)
-  assert.equal(pending.status, 202)
-  assert.match(JSON.parse(pending.body).message, /自动重试/)
-  assert.equal(pending.cookies, undefined)
-  assert.equal(JSON.parse((await call('/api/session', flow)).body).flow.userCode, 'TEST-123')
-  failProfile = false
-  timestampOffset += 1000
-  const allowed = await complete(flow)
-  assert.equal(tokenRequests, 2, 'retry should reuse the already exchanged GitHub token')
-  assert.equal(allowed.status, 200)
-  const session = allowed.cookies.find((cookie) => cookie.startsWith('__Host-pr_preview_admin_'))
-  assert.match(session, /SameSite=Strict.*; Secure$/)
-  const cookie = session.split(';')[0]
-  assert.equal((await call('/api/config', { ...remote, cookie })).status, 200)
-  const form = { ...remote, cookie, 'content-type': 'application/x-www-form-urlencoded' }
-  assert.equal((await call('/api/updates/source', form, 'POST', 'repository=invalid')).status, 400)
-  const saved = await call('/api/updates/source', form, 'POST', 'repository=example-org%2Ffork')
-  assert.equal(saved.status, 200)
-  assert.equal(JSON.parse(saved.body).repository, 'example-org/fork')
-  assert.equal(JSON.parse((await call('/api/config', { ...remote, cookie })).body).updateSource.repository, 'example-org/fork')
-  assert.equal((await call('/api/updates/source', form, 'POST', 'repository=')).status, 200)
-  const readPolicy = async () => JSON.parse((await call('/api/config', { ...remote, cookie })).body)
-  const before = (await readPolicy()).ratePolicy
-  assert.deepEqual(before, { previewPerIpDay: 100, previewPerPrHour: 0, uploadsPerOwnerDay: 100 })
-  async function configurePolicy(value) {
-    const body = new URLSearchParams(value).toString()
-    assert.equal((await call('/api/save-rate-policy', form, 'POST', body)).status, 202)
-    const end = Date.now() + 5000
-    for (;;) {
-      const config = await readPolicy()
-      if (!config.busy) return config
-      assert.ok(Date.now() < end, 'rate policy worker did not complete')
-      await delay(20)
-    }
-  }
-  const policy = { previewPerIpDay: 3, previewPerPrHour: 4, uploadsPerOwnerDay: 5 }
-  assert.deepEqual((await configurePolicy(policy)).ratePolicy, policy)
-  const invalid = await configurePolicy({ ...policy, previewPerPrHour: -1 })
-  assert.equal(invalid.result.failed, true)
-  assert.deepEqual(invalid.ratePolicy, policy)
-  async function readSession() {
-    const result = await call('/api/session', { ...remote, cookie })
-    assert.equal(result.status, 200)
-    return JSON.parse(result.body)
-  }
-  const beforeRestart = await readSession()
-  assert.equal(beforeRestart.user, 'owner-github')
-  assert.equal(beforeRestart.access, 'cloudflare')
-  assert.ok(beforeRestart.sessionRemainingMs > 0 && beforeRestart.sessionRemainingMs <= 8 * 60 * 60 * 1000)
-  assert.equal((await call('/api/config', { ...remote, cookie, 'cf-access-jwt-assertion': token({ sub: 'new-subject' }) })).status, 401)
-  assert.equal((await call('/api/config', { host: access.host, cookie })).status, 403)
-  await new Promise((resolve) => server.close(resolve))
-  server = startServer()
-  await once(server, 'listening')
-  const afterRestart = await readSession()
-  assert.equal(afterRestart.user, 'owner-github')
-  assert.ok(afterRestart.sessionRemainingMs <= beforeRestart.sessionRemainingMs)
-  assert.equal(tokenRequests, 2, 'refresh and restart should not contact GitHub')
-
-  timestampOffset += 8 * 60 * 60 * 1000
-  const expired = { ...remote, cookie, 'cf-access-jwt-assertion': token() }
-  assert.deepEqual(JSON.parse((await call('/api/session', expired)).body), { access: 'cloudflare', flow: null })
-  assert.equal((await call('/api/config', expired)).status, 401)
-  assert.equal(tokenRequests, 2, 'expiry should wait for an explicit new login')
-})
-
 test('Access MFA mode isolates the callback, hands off once to the original browser and persists only the local session', async (t) => {
   const directory = await mkdtemp('/tmp/prbeacon-ssh-access-')
+  saveReleaseSource(directory, 'example-org/prbeacon')
   const port = await sparePort()
   let callbackPort = await sparePort()
   while (callbackPort === port) callbackPort = await sparePort()
@@ -210,15 +76,12 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
     PRBEACON_ACCESS_LOGIN_EMAIL: access.email,
     PRBEACON_ACCESS_LOGIN_PORT: String(callbackPort),
   }
-  assert.throws(() => readAccessLogin({}), /回调端口/)
+  assert.throws(() => readAccessLogin({}), /应用 AUD/)
   assert.throws(() => readAccessLogin({ ...env, PRBEACON_ACCESS_LOGIN_PORT: '443' }), /回调端口/)
   assert.throws(() => readAccessLogin({ ...env, PRBEACON_ACCESS_LOGIN_TEAM: 'example.test' }), /团队域名/)
   const accessLogin = readAccessLogin(env)
-  assert.throws(() => serveAdmin({ directory, port, accessLogin, access }), /同时启用/)
   assert.throws(() => serveAdmin({ directory, port, accessLogin: { ...accessLogin, port } }), /端口必须/)
   const startServer = () => serveAdmin({ directory, port, accessLogin, fetchAccessKeys: keys,
-    oauth: { allowedUser: 'old-github', clientId: 'old-client' },
-    onSetupCode: () => assert.fail('Access mode must not create an Authy owner setup code'),
   })
   let server = startServer()
   t.after(async () => {
@@ -263,8 +126,7 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.equal((await local('/healthz', { 'cf-ray': 'proxy' })).status, 404)
   assert.equal((await local('/api/session', { 'cf-access-jwt-assertion': token() })).status, 403)
   assert.equal((await local('/', { host: accessLogin.host, 'cf-access-jwt-assertion': token() })).status, 403)
-  assert.equal((await local('/complete-login', { origin }, {})).status, 403)
-  await assert.rejects(stat(directory + '/.local/admin-identity/admin.sqlite'), { code: 'ENOENT' })
+  assert.equal((await local('/complete-login', { origin }, {})).status, 401)
   assert.equal((await local('/api/preview-records')).status, 401)
   for (const path of ['/', '/healthz', '/assets/main.js', '/api/config', '/api/session', '/api/preview-records', '/projects']) {
     assert.equal((await remote(path, token())).status, 404, path)
@@ -300,6 +162,41 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   const [cleared, session] = cookies(completions.find((entry) => entry.status === 200))
   assert.match(cleared, /=$/)
   const headers = { cookie: session }
+  const ghcr = { repository: 'example-org/prbeacon', username: 'fixture-reader', token: 'ghp_fixture' }
+  const credentialPath = '/api/updates/ghcr-credentials'
+  assert.equal((await remote(credentialPath, token(), { origin: publicOrigin }, ghcr)).status, 404)
+  assert.equal((await local(credentialPath, { origin }, ghcr)).status, 401)
+  assert.equal((await local(credentialPath, { ...headers, origin: publicOrigin }, ghcr)).status, 403)
+  assert.equal((await local(credentialPath, { ...headers, origin }, { ...ghcr, repository: 'other/prbeacon' })).status, 409)
+  assert.equal((await local('/api/audit')).status, 401)
+  let expectedToken = ghcr.token
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(new URL(url).hostname, 'ghcr.io')
+    if (new URL(url).pathname === '/token') {
+      return options.headers?.Authorization === 'Basic ' + Buffer.from('fixture-reader:' + expectedToken).toString('base64')
+        ? Response.json({ token: 'pull-token' }) : new Response(expectedToken, { status: 403 })
+    }
+    assert.equal(options.headers.Authorization, 'Bearer pull-token')
+    return new Response(null, { status: 404 })
+  })
+  const saved = await local(credentialPath, { ...headers, origin }, ghcr)
+  assert.equal(saved.status, 200)
+  assert.deepEqual(JSON.parse(saved.body), { ghcrCredentialsConfigured: true })
+  assert.equal((await stat(join(directory, '.local', 'ghcr-example-org@prbeacon.credentials'))).mode & 0o777, 0o600)
+  const checkGhcr = () => local('/api/updates/check-preview', { ...headers, origin }, {})
+  assert.deepEqual(JSON.parse((await checkGhcr()).body), { candidate: null })
+  expectedToken = 'ghp_fixture_rotated'
+  const denied = await checkGhcr()
+  assert.equal(denied.status, 502)
+  assert.ok(!denied.body.includes(expectedToken))
+  assert.equal((await local(credentialPath, { ...headers, origin }, { ...ghcr, token: expectedToken })).status, 200)
+  assert.deepEqual(JSON.parse((await checkGhcr()).body), { candidate: null })
+  const audit = await local('/api/audit?action=update-ghcr-credentials', headers)
+  assert.equal(audit.status, 200)
+  const { events } = JSON.parse(audit.body)
+  assert.equal(events.length, 2)
+  assert.ok(events.every((event) => event.actor === access.email && event.target === ghcr.repository))
+  assert.ok(!audit.body.includes(ghcr.token))
   assert.equal((await local('/api/preview-records?limit=101', headers)).status, 400)
   assert.equal((await local('/api/preview-records', headers)).status, 503)
   const catalog = directory + '/state/public/.preview-catalog'
@@ -325,8 +222,8 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.equal(status.role, 'owner')
   assert.ok(status.sessionRemainingMs > 0 && status.sessionRemainingMs <= 300_000)
   assert.equal((await local('/api/config', headers)).status, 200)
-  assert.equal((await local('/api/accounts', headers)).status, 403)
-  assert.equal((await local('/api/admin-access/import', { ...headers, origin }, {})).status, 403)
+  assert.equal((await local('/api/accounts', headers)).status, 404)
+  assert.equal((await local('/api/admin-access/import', { ...headers, origin }, {})).status, 404)
   assert.equal((await remote('/api/config', token(), headers)).status, 404)
   const stored = directory + '/.local/admin-ssh-access-session-' + port + '.json'
   assert.equal((await stat(stored)).mode & 0o777, 0o600)

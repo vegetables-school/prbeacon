@@ -3,9 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { MessagePlugin, Space as TSpace, Table as TTable } from 'tdesign-vue-next'
 import { api } from '../api'
 import { formatTime } from '../format'
-import OwnerCodeField from '../OwnerCodeField.vue'
 
-const props = defineProps({ authMethod: String })
 
 const emit = defineEmits(['unauthorized'])
 const channels = [
@@ -31,11 +29,9 @@ const testColumns = [
 const checking = ref(false)
 const installing = ref(false)
 const confirmation = ref(null)
-const ownerCode = ref('')
-const ownerError = ref('')
+const installError = ref('')
 watch(confirmation, () => {
-  ownerCode.value = ''
-  ownerError.value = ''
+  installError.value = ''
 })
 
 function closeConfirmation() {
@@ -123,20 +119,18 @@ async function followUpdate() {
 }
 
 async function install() {
-  if (!confirmation.value || installing.value || (props.authMethod === 'authy' && !/^\d{6}$/.test(ownerCode.value))) return
+  if (!confirmation.value || installing.value) return
   const { channel, candidate } = confirmation.value
   installing.value = true
-  ownerError.value = ''
+  installError.value = ''
   try {
-    await api('/api/updates/install', { channel, selection: candidate.selection, ownerCode: ownerCode.value })
+    await api('/api/updates/install', { channel, selection: candidate.selection })
     confirmation.value = null
     await followUpdate()
   } catch (error) {
     installing.value = false
-    if (confirmation.value && props.authMethod === 'authy' && error.status !== 401) ownerError.value = error.message
+    if (confirmation.value && error.status !== 401) installError.value = error.message
     else failure(error)
-  } finally {
-    ownerCode.value = ''
   }
 }
 
@@ -157,7 +151,7 @@ onUnmounted(() => { disposed = true })
   <section>
     <div class="page-heading">
       <div><h1>版本更新</h1><p v-if="info?.repository">更新源 {{ info.repository }}</p></div>
-      <t-button href="/settings" variant="outline">配置更新源</t-button>
+      <t-button href="/settings#update-source" variant="outline">配置更新源</t-button>
     </div>
     <t-alert v-if="loadError" theme="error" :message="loadError">
       <template #operation><t-button variant="text" @click="refresh">重试</t-button></template>
@@ -178,8 +172,20 @@ onUnmounted(() => { disposed = true })
           <t-alert v-if="!info.canInstall" theme="info" message="当前启动方式支持检测。安装需使用 admin-service.mjs 启动后台。" />
           <t-card v-for="channel in channels" :key="channel.key" :title="channel.title">
             <template v-if="channel.key === 'preview'" #actions>
-              <t-button variant="outline" :loading="checking" :disabled="installing" @click="checkPreview">检测最新版本</t-button>
+              <t-space>
+                <t-button v-if="info.canConfigureGhcr" variant="outline" :disabled="checking || installing" href="/settings#ghcr-credentials">
+                  {{ info.ghcrCredentialsConfigured ? '更新读取凭据' : '配置读取凭据' }}
+                </t-button>
+                <t-button variant="outline" :loading="checking" :disabled="installing" @click="checkPreview">检测最新版本</t-button>
+              </t-space>
             </template>
+            <p v-if="channel.key === 'preview'" class="muted">
+              GHCR 读取凭据
+              <t-tag :theme="info.ghcrCredentialsConfigured ? 'success' : 'default'" variant="light">
+                {{ info.ghcrCredentialsConfigured ? '已配置' : '未配置' }}
+              </t-tag>
+              · {{ checking ? '正在测试读取' : !preview ? '尚未测试读取' : preview.error ? '读取失败' : '读取成功' }}
+            </p>
             <template v-for="result in [channel.key === 'stable' ? info.stable : preview]" :key="channel.key">
               <t-alert v-if="result?.error" theme="warning" :message="result.error" />
               <template v-else-if="result?.candidate">
@@ -199,6 +205,10 @@ onUnmounted(() => { disposed = true })
                 <p v-if="result.candidate.message" class="release-notes">{{ result.candidate.message }}</p>
                 <p v-if="channel.key === 'stable' && result.candidate.notes" class="release-notes">{{ result.candidate.notes }}</p>
                 <p v-if="result.candidate.publishedAt" class="muted">发布于 {{ new Date(result.candidate.publishedAt).toLocaleString() }}</p>
+                <t-alert v-if="result.candidate.signatureStatus === 'key-missing'" theme="warning"
+                  message="请先在服务器配置更新签名公钥 PRBEACON_UPDATE_PUBLIC_KEY_FILE。" />
+                <t-alert v-else-if="result.candidate.signatureStatus === 'unsigned'" theme="warning"
+                  message="该版本未提供发布签名，无法安装。" />
                 <div class="release-actions">
                   <t-space>
                     <a v-if="result.candidate.compareUrl" :href="result.candidate.compareUrl" target="_blank" rel="noopener noreferrer">查看差异</a>
@@ -255,12 +265,11 @@ onUnmounted(() => { disposed = true })
       </t-space>
     </t-loading>
     <t-dialog :visible="Boolean(confirmation)" header="安装此版本"
-      :confirm-btn="{ content: '下载并安装', loading: installing, disabled: props.authMethod === 'authy' && !/^\d{6}$/.test(ownerCode) }"
+      :confirm-btn="{ content: '下载并安装', loading: installing }"
       :close-on-overlay-click="false" @confirm="install" @close="closeConfirmation" @cancel="closeConfirmation">
       <form v-if="confirmation" class="device" @submit.prevent="install">
         <p>{{ confirmationText }}</p>
-        <t-alert v-if="ownerError" theme="error" :message="ownerError" />
-        <OwnerCodeField v-if="props.authMethod === 'authy'" v-model="ownerCode" :disabled="installing" />
+        <t-alert v-if="installError" theme="error" :message="installError" />
       </form>
     </t-dialog>
   </section>

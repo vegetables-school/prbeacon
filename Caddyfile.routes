@@ -4,6 +4,7 @@
 		{$PREVIEW_CADDY_TRUSTED_PROXIES}
 		client_ip_headers CF-Connecting-IP
 		timeouts {
+			read_header 10s
 			read_body 3m
 		}
 	}

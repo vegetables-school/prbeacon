@@ -5,28 +5,57 @@ import http.client
 import json
 import os
 import re
-import sys
 import tempfile
 import urllib.parse
 import urllib.request
-import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
-from preview.protocol import DIGEST_HEADER, PR, REPOSITORY_ID, Publication
+from preview.protocol import ARTIFACT_HEADER, BUILD_HEADER, DIGEST_HEADER, PR, REPOSITORY_ID, Publication
 
 MAX_ARCHIVE = 100 * 1024**2
-MAX_EXTRACTED = 300 * 1024**2
-MAX_ENTRIES = 5000
+
+
+def github_request(path):
+    return urllib.request.Request(
+        f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}{path}",
+        headers={"Accept": "application/vnd.github+json"},
+    )
 
 
 def api(path):
-    request = urllib.request.Request(
-        f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}{path}",
-        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"},
-    )
+    request = github_request(path)
+    request.add_unredirected_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
     with urllib.request.urlopen(request, timeout=20) as response:
         return json.load(response)
+
+
+def download_artifact(build, archive):
+    result = api(f"/actions/runs/{build}/artifacts?name=preview-site&per_page=2")
+    if result["total_count"] != 1 or len(result["artifacts"]) != 1:
+        raise ValueError("Expected one preview-site artifact")
+    artifact, = result["artifacts"]
+    identity, expected = str(artifact["id"]), artifact["size_in_bytes"]
+    if (not re.fullmatch(REPOSITORY_ID, identity) or artifact["name"] != "preview-site"
+            or artifact["expired"] is not False or type(expected) is not int or not 0 < expected <= MAX_ARCHIVE):
+        raise ValueError("GitHub returned invalid artifact metadata")
+    request = github_request(f"/actions/artifacts/{identity}/zip")
+    request.add_unredirected_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
+    checksum = hashlib.sha256()
+    size = 0
+    with urllib.request.urlopen(request, timeout=20) as response:
+        if urllib.parse.urlsplit(response.geturl()).scheme != urllib.parse.urlsplit(request.full_url).scheme:
+            raise ValueError("GitHub artifact download changed scheme")
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            if size > expected:
+                raise ValueError("Artifact exceeds the expected size")
+            checksum.update(chunk)
+            archive.write(chunk)
+    digest = checksum.hexdigest()
+    if size != expected or artifact["digest"] != f"sha256:{digest}":
+        raise ValueError("GitHub artifact digest or size mismatch")
+    return identity, size, digest
 
 
 def identify_pull_request(run):
@@ -76,7 +105,8 @@ def upload(endpoint, method, repository_id, publication, path, body, size, conte
     token = oidc_token(publication.audience(f"https://{endpoint.netloc}", method, repository_id))
     headers = {"Authorization": f"Bearer {token}", "Content-Length": str(size), "Content-Type": content_type}
     if method == "PUT":
-        headers[DIGEST_HEADER] = publication.digest
+        headers.update({DIGEST_HEADER: publication.digest, BUILD_HEADER: publication.build,
+                        ARTIFACT_HEADER: publication.artifact})
     conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=180)
     try:
         conn.request(method, path, body, headers)
@@ -89,7 +119,7 @@ def upload(endpoint, method, repository_id, publication, path, body, size, conte
         conn.close()
 
 
-def main(source):
+def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     run = event["workflow_run"]
     pr = identify_pull_request(run)
@@ -103,38 +133,16 @@ def main(source):
     repository_id = os.environ["GITHUB_REPOSITORY_ID"]
     if not re.fullmatch(REPOSITORY_ID, repository_id):
         raise ValueError("GitHub returned an invalid repository ID")
-    if not (source / "index.html").is_file():
-        raise ValueError("The artifact must have index.html at its root")
+    build = str(run["id"])
+    if not re.fullmatch(REPOSITORY_ID, build):
+        raise ValueError("GitHub returned an invalid build ID")
     alias = os.environ.get("PREVIEW_ALIAS") or None
-    with tempfile.TemporaryDirectory() as temp:
-        archive = Path(temp) / "playground.zip"
-        count = 0
-        total = 0
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for path in source.rglob("*"):
-                count += 1
-                if count > MAX_ENTRIES:
-                    raise ValueError("Artifact exceeds the file count limit")
-                if path.is_symlink() or (not path.is_file() and not path.is_dir()):
-                    raise ValueError("Only regular files and directories may be uploaded")
-                if path.is_file():
-                    total += path.stat().st_size
-                    if total > MAX_EXTRACTED:
-                        raise ValueError("Artifact exceeds the extracted size limit")
-                    bundle.write(path, path.relative_to(source))
-                    if bundle.fp.tell() > MAX_ARCHIVE:
-                        raise ValueError("Artifact exceeds the upload size limit")
-        size = archive.stat().st_size
-        if size > MAX_ARCHIVE:
-            raise ValueError("Artifact exceeds the upload size limit")
-        digest = hashlib.sha256()
-        with archive.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-            stream.seek(0)
-            publication = Publication(str(pr), sha, attempt, digest.hexdigest(), alias)
-            upload(endpoint, "PUT", repository_id, publication, f"/incoming/{repository_id}/{pr}/{sha}/{attempt}.zip",
-                   stream, size, "application/zip")
+    with tempfile.TemporaryFile() as archive:
+        artifact, size, digest = download_artifact(build, archive)
+        archive.seek(0)
+        publication = Publication(str(pr), sha, attempt, digest, alias, build, artifact)
+        upload(endpoint, "PUT", repository_id, publication, f"/incoming/{repository_id}/{pr}/{sha}/{attempt}.zip",
+               archive, size, "application/zip")
         manifest = json.dumps({key: value for key, value in asdict(publication).items() if value is not None}).encode()
         result = upload(endpoint, "POST", repository_id, publication, f"/publish/{repository_id}",
                         manifest, len(manifest), "application/json")
@@ -148,4 +156,4 @@ def main(source):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main()
