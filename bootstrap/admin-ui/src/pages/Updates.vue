@@ -16,6 +16,11 @@ const comparison = {
 }
 const comparisonTheme = { ahead: 'primary', diverged: 'warning', unknown: 'warning' }
 const info = ref(null)
+const ghcrDirectory = computed(() => {
+  if (!info.value?.repository) return null
+  const [owner, repository] = info.value.repository.toLowerCase().split('/')
+  return `https://github.com/${owner}/${repository}/pkgs/container/${repository}`
+})
 const loadError = ref('')
 const preview = ref(null)
 const testBuilds = ref(null)
@@ -179,6 +184,12 @@ onUnmounted(() => { disposed = true })
                 <t-button variant="outline" :loading="checking" :disabled="installing" @click="checkPreview">检测最新版本</t-button>
               </t-space>
             </template>
+            <p v-if="channel.key === 'preview' && ghcrDirectory" class="muted">
+              GHCR 目录
+              <a :href="ghcrDirectory" target="_blank" rel="noopener noreferrer">
+                <code>ghcr.io/{{ info.repository.toLowerCase() }}</code> ↗
+              </a>
+            </p>
             <p v-if="channel.key === 'preview'" class="muted">
               GHCR 读取凭据
               <t-tag :theme="info.ghcrCredentialsConfigured ? 'success' : 'default'" variant="light">

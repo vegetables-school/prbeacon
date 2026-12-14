@@ -1,6 +1,6 @@
 # PRBeacon 命令行部署
 
-需要 Git、Node.js 22.13+、Docker Compose v2 和 `flock`。在新建部署目录中运行。通过 `--repository OWNER/REPO` 或 `PR_PREVIEW_REPOSITORY` 指定要拉取的 GitHub 仓库。部署代码仓库需要凭据时，可在本机使用 Git HTTPS 凭据，或为安装进程提供仅能读取部署代码的 `PR_PREVIEW_GITHUB_TOKEN`。
+需要 Git、Node.js 22.13+、支持 `tarfile.data_filter` 的 Python 3（建议 3.12+）、Docker Compose v2 和 `flock`。在新建部署目录中运行。通过 `--repository OWNER/REPO` 或 `PR_PREVIEW_REPOSITORY` 指定要拉取的 GitHub 仓库。部署代码仓库需要凭据时，可在本机使用 Git HTTPS 凭据，或为安装进程提供仅能读取部署代码的 `PR_PREVIEW_GITHUB_TOKEN`。
 
 ## Rootless Docker 和源站隔离
 

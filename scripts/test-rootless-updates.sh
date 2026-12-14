@@ -25,7 +25,7 @@ if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 fi
 stage=$(sudo mktemp -d /home/$operator/acceptance.XXXXXX)
-sudo mkdir "$stage/repo"
+sudo mkdir "$stage/repo" "$stage/tmp"
 tar --exclude='./.local' --exclude='./state' --exclude='node_modules' -cf - . |
   sudo tar -xf - -C "$stage/repo"
 sudo chown -R "$operator:$operator" "$stage"
@@ -44,11 +44,24 @@ if ! "${run[@]}" dockerd-rootless-setuptool.sh install --force; then
   "${run[@]}" journalctl --user --unit docker.service --no-pager -n 60 || true
   exit 1
 fi
-"${run[@]}" env PRBEACON_ROOTLESS=1 bash -c '
+"${run[@]}" env PRBEACON_ROOTLESS=1 TMPDIR="$stage/tmp" bash -c '
   set -euo pipefail
   cd "$1/repo"
   docker info --format "{{json .SecurityOptions}}"
   node --test bootstrap/test/e2e/version-updates.test.mjs
 ' -- "$stage"
+
+# Build outside the management sandbox, as the release workflow does. Test the
+# consumer in that sandbox, including signature verification and real Docker load.
+sha=$(git rev-parse HEAD)
+"${run[@]}" mkdir "$stage/assets"
+"${run[@]}" env GITHUB_SHA="$sha" bash -c 'cd "$1/repo"; bash scripts/build-version-assets.sh "preview-$2" "$1/assets"' -- "$stage" "$sha"
+sudo systemd-run --quiet --wait --pipe --collect --unit=prbeacon-update-acceptance \
+  -p "User=$operator" -p NoNewPrivileges=yes -p RestrictSUIDSGID=yes -p PrivateTmp=yes \
+  -p ProtectSystem=strict -p "ReadWritePaths=/home/$operator" -p UMask=0077 \
+  /usr/bin/env HOME="/home/$operator" XDG_RUNTIME_DIR="/run/user/$uid" \
+  DOCKER_CONFIG="/home/$operator/.docker" DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
+  DOCKER_CONTEXT= PRBEACON_ROOTLESS=1 TMPDIR="$stage/tmp" PATH="$node_dir:$PATH" \
+  LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" node "$stage/repo/bootstrap/test/e2e/hardened-stage.mjs" "$stage/assets" "$stage/install" "$sha"
 
 sudo env GITHUB_ACTIONS=true bash "$root/scripts/test-certbot-hook.sh" "$stage/repo" "$operator" "$(command -v node)"

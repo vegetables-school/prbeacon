@@ -40,6 +40,9 @@ export async function diagnose(directory, port) {
   const checks = [{ state: bundled ? 'OK' : 'FAIL', name: '安装包', message: bundled ? directory : '缺少后台程序或构建产物。' }]
   if (!bundled) return checks
   checks.push({ state: 'INFO', name: 'Node.js', message: process.version })
+  const safeExtraction = available('python3', ['-c', 'import tarfile; assert hasattr(tarfile, "data_filter")'])
+  checks.push({ state: safeExtraction ? 'OK' : 'WARN', name: 'Python 安全解包',
+    message: safeExtraction ? '已支持 tarfile.data_filter。' : '后台升级需要 Python 3.12+ 或支持安全解包过滤器的维护版本。' })
   const disk = statfsSync(directory)
   checks.push({ state: 'INFO', name: '可用磁盘', message: `${(disk.bavail * disk.bsize / 1024 ** 3).toFixed(1)} GiB` })
   for (const [name, command, args] of [['Docker Compose', 'docker', ['compose', 'version']], ['flock', 'flock', ['--version']]]) {
