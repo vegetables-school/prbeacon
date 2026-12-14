@@ -36,6 +36,10 @@ run=(sudo runuser -u "$operator" -- env HOME="/home/$operator" XDG_RUNTIME_DIR="
   DOCKER_CONFIG="/home/$operator/.docker" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
   DOCKER_CONTEXT= PATH="$node_dir:$PATH" bash -c 'cd "$HOME"; exec "$@"' --)
 trap '"${run[@]}" systemctl --user stop docker.service >/dev/null 2>&1 || true' EXIT
+"${run[@]}" test -w "/run/user/$uid"
+# The hosted image can leave the runner's runtime directory in the user manager.
+# Configure the daemon's manager too; the CLI environment alone is insufficient.
+"${run[@]}" systemctl --user import-environment HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME
 if ! "${run[@]}" dockerd-rootless-setuptool.sh install --force; then
   "${run[@]}" journalctl --user --unit docker.service --no-pager -n 60 || true
   exit 1
