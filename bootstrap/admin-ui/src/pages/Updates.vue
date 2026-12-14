@@ -30,11 +30,6 @@ const checking = ref(false)
 const installing = ref(false)
 const confirmation = ref(null)
 const installError = ref('')
-const ghcrDialog = ref(false)
-const ghcrForm = ref({ username: '', token: '' })
-const ghcrError = ref('')
-const savingGhcr = ref(false)
-const canSaveGhcr = computed(() => Boolean(ghcrForm.value.username.trim() && ghcrForm.value.token.trim()))
 watch(confirmation, () => {
   installError.value = ''
 })
@@ -78,33 +73,6 @@ async function checkPreview() {
     preview.value = { error: error.message }
   } finally {
     checking.value = false
-  }
-}
-
-function closeGhcrDialog() {
-  if (savingGhcr.value) return
-  ghcrDialog.value = false
-  ghcrForm.value = { username: '', token: '' }
-  ghcrError.value = ''
-}
-
-async function saveGhcr() {
-  if (savingGhcr.value || !canSaveGhcr.value) return
-  savingGhcr.value = true
-  ghcrError.value = ''
-  try {
-    const result = await api('/api/updates/ghcr-credentials', { repository: info.value.repository, ...ghcrForm.value })
-    info.value.ghcrCredentialsConfigured = result.ghcrCredentialsConfigured
-    preview.value = null
-    savingGhcr.value = false
-    closeGhcrDialog()
-    MessagePlugin.success('已保存 GHCR 凭据，请检测最新版本验证读取。')
-  } catch (error) {
-    if (error.status === 401) emit('unauthorized')
-    else ghcrError.value = error.message
-  } finally {
-    savingGhcr.value = false
-    ghcrForm.value.token = ''
   }
 }
 
@@ -183,7 +151,7 @@ onUnmounted(() => { disposed = true })
   <section>
     <div class="page-heading">
       <div><h1>版本更新</h1><p v-if="info?.repository">更新源 {{ info.repository }}</p></div>
-      <t-button href="/settings" variant="outline">配置更新源</t-button>
+      <t-button href="/settings#update-source" variant="outline">配置更新源</t-button>
     </div>
     <t-alert v-if="loadError" theme="error" :message="loadError">
       <template #operation><t-button variant="text" @click="refresh">重试</t-button></template>
@@ -205,7 +173,7 @@ onUnmounted(() => { disposed = true })
           <t-card v-for="channel in channels" :key="channel.key" :title="channel.title">
             <template v-if="channel.key === 'preview'" #actions>
               <t-space>
-                <t-button v-if="info.canConfigureGhcr" variant="outline" :disabled="checking || installing" @click="ghcrDialog = true">
+                <t-button v-if="info.canConfigureGhcr" variant="outline" :disabled="checking || installing" href="/settings#ghcr-credentials">
                   {{ info.ghcrCredentialsConfigured ? '更新读取凭据' : '配置读取凭据' }}
                 </t-button>
                 <t-button variant="outline" :loading="checking" :disabled="installing" @click="checkPreview">检测最新版本</t-button>
@@ -296,20 +264,6 @@ onUnmounted(() => { disposed = true })
         </template>
       </t-space>
     </t-loading>
-    <t-dialog :visible="ghcrDialog" :header="info?.ghcrCredentialsConfigured ? '更新 GHCR 读取凭据' : '配置 GHCR 读取凭据'"
-      :confirm-btn="{ content: '保存凭据', loading: savingGhcr, disabled: !canSaveGhcr }"
-      :close-on-overlay-click="false" @confirm="saveGhcr" @close="closeGhcrDialog" @cancel="closeGhcrDialog">
-      <form v-if="ghcrDialog" class="device" @submit.prevent="saveGhcr">
-        <p>{{ info?.repository }} 的私有 GHCR 预览包使用此凭据。保存后可检测读取权限。</p>
-        <t-alert v-if="ghcrError" theme="error" :message="ghcrError" />
-        <label class="field">GitHub 用户名
-          <t-input v-model="ghcrForm.username" :disabled="savingGhcr" autocomplete="off" />
-        </label>
-        <label class="field">GitHub classic PAT（仅 read:packages）
-          <t-input v-model="ghcrForm.token" type="password" :disabled="savingGhcr" autocomplete="new-password" />
-        </label>
-      </form>
-    </t-dialog>
     <t-dialog :visible="Boolean(confirmation)" header="安装此版本"
       :confirm-btn="{ content: '下载并安装', loading: installing }"
       :close-on-overlay-click="false" @confirm="install" @close="closeConfirmation" @cancel="closeConfirmation">

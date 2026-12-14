@@ -189,7 +189,10 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       repositories, names, certificate, certificateExpiresAt, certificateError, dnsVerified, activeDomain, activeNames,
       result, busy, configError, certificateEmail, ratePolicy,
       renewal: renewalEnabled(directory), cloudflare: cloudflareStatus(directory),
-      updateSource: { repository: source?.repository ?? '', fallback: environmentSource?.repository ?? '' },
+      updateSource: {
+        repository: source?.repository ?? '', fallback: environmentSource?.repository ?? '',
+        ghcrCredentialsConfigured: Boolean(source?.ghcr?.managed || (source?.ghcr?.username && source.ghcr.tokenFile)),
+      },
     }
   }
 

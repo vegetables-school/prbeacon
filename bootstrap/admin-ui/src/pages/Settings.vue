@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Checkbox as TCheckbox, Form as TForm, FormItem as TFormItem, InputNumber as TInputNumber, MessagePlugin, TagInput as TTagInput, Textarea as TTextarea } from 'tdesign-vue-next'
 import { api, runJob } from '../api'
 import { formatTime } from '../format'
@@ -23,6 +23,27 @@ const ratePolicy = reactive({})
 const updateRepository = ref('')
 const updateTarget = ref(null)
 const updateError = ref('')
+const ghcrForm = reactive({ username: '', token: '' })
+const canSaveGhcr = computed(() => Boolean(config.value?.updateSource?.repository &&
+  ghcrForm.username.trim() && ghcrForm.token.trim() && !busy.value))
+
+async function saveGhcr() {
+  if (!canSaveGhcr.value) return
+  busy.value = 'ghcr-credentials'
+  try {
+    const result = await api('/api/updates/ghcr-credentials', {
+      repository: config.value.updateSource.repository, ...ghcrForm,
+    })
+    config.value.updateSource.ghcrCredentialsConfigured = result.ghcrCredentialsConfigured
+    MessagePlugin.success('已保存 GHCR 凭据，请返回版本更新检测读取。')
+  } catch (failure) {
+    handle(failure)
+  } finally {
+    ghcrForm.username = ''
+    ghcrForm.token = ''
+    busy.value = ''
+  }
+}
 
 function requestUpdateSource() {
   updateTarget.value = updateRepository.value.trim()
@@ -116,6 +137,13 @@ function pasteRepositories({ e, pasteValue }) {
 async function load() {
   try {
     update(await api('/api/config'))
+    await nextTick()
+    const anchor = window.location.hash.slice(1)
+    if (['update-source', 'ghcr-credentials'].includes(anchor)) {
+      const target = document.getElementById(anchor)
+      target?.scrollIntoView({ block: 'start' })
+      target?.focus({ preventScroll: true })
+    }
   } catch (failure) {
     if (failure.status === 401) emit('unauthorized')
     else error.value = failure.message
@@ -373,7 +401,7 @@ onMounted(load)
           <t-button type="submit" :loading="busy === 'save-rate-policy'">保存限额</t-button>
         </t-form>
       </t-card>
-      <t-card title="PRBeacon 更新源" :bordered="false" class="service-card">
+      <t-card id="update-source" tabindex="-1" title="PRBeacon 更新源" :bordered="false" class="service-card">
         <t-form :data="{ repository: updateRepository }" label-align="top" :disabled="Boolean(busy)" @submit="requestUpdateSource">
           <t-form-item label="GitHub 仓库" name="repository" tips="正式版读取 Releases，预览版读取同名 GHCR 包，测试版查询开放 PR 和 Actions 安装包。请选择你信任的 PRBeacon 发布仓库。">
             <t-input v-model="updateRepository" placeholder="owner/repo" />
@@ -382,6 +410,25 @@ onMounted(load)
           <div class="settings-actions">
             <t-button type="submit" :loading="busy === 'update-source'">保存更新源</t-button>
             <t-button href="/updates" variant="outline">查看版本更新</t-button>
+          </div>
+        </t-form>
+      </t-card>
+      <t-card id="ghcr-credentials" tabindex="-1" title="GHCR 读取凭据（可选）" :bordered="false" class="service-card">
+        <p class="settings-hint muted">公开包无需配置。私有包使用当前更新源对应的 GitHub classic PAT，仅需 read:packages 权限。</p>
+        <p>读取凭据 <t-tag :theme="config.updateSource?.ghcrCredentialsConfigured ? 'success' : 'default'" variant="light">
+          {{ config.updateSource?.ghcrCredentialsConfigured ? '已配置' : '未配置' }}
+        </t-tag></p>
+        <t-alert v-if="!config.updateSource?.repository" theme="info" message="请先保存 PRBeacon 更新源。" />
+        <t-form :data="ghcrForm" label-align="top" :disabled="Boolean(busy) || !config.updateSource?.repository" @submit="saveGhcr">
+          <t-form-item label="GitHub 用户名" name="username">
+            <t-input v-model="ghcrForm.username" autocomplete="off" />
+          </t-form-item>
+          <t-form-item label="GitHub classic PAT（仅 read:packages）" name="token" tips="凭据仅保存在服务器，不会回显。留空不会覆盖已有凭据。">
+            <t-input v-model="ghcrForm.token" type="password" autocomplete="new-password" />
+          </t-form-item>
+          <div class="settings-actions">
+            <t-button type="submit" :disabled="!canSaveGhcr" :loading="busy === 'ghcr-credentials'">保存读取凭据</t-button>
+            <t-button href="/updates" variant="outline">返回版本更新</t-button>
           </div>
         </t-form>
       </t-card>

@@ -34,9 +34,8 @@ node_dir=$(dirname "$(command -v node)")
 run=(sudo runuser -u "$operator" -- env HOME="/home/$operator" XDG_RUNTIME_DIR="/run/user/$uid"
   XDG_CONFIG_HOME="/home/$operator/.config" XDG_DATA_HOME="/home/$operator/.local/share"
   DOCKER_CONFIG="/home/$operator/.docker" DOCKER_HOST="unix:///run/user/$uid/docker.sock"
-  DOCKER_CONTEXT= PATH="$node_dir:$PATH")
+  DOCKER_CONTEXT= PATH="$node_dir:$PATH" bash -c 'cd "$HOME"; exec "$@"' --)
 trap '"${run[@]}" systemctl --user stop docker.service >/dev/null 2>&1 || true' EXIT
-cd "$stage/repo"
 "${run[@]}" dockerd-rootless-setuptool.sh install --force
 "${run[@]}" env PRBEACON_ROOTLESS=1 bash -c '
   set -euo pipefail
