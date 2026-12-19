@@ -9,6 +9,7 @@ const requestLimit = 100_000
 const hour = 3_600_000
 const day = 24 * hour
 const id = /^[a-f0-9]{32}$/
+const bindingId = /^[a-f0-9]{32}(?:[a-f0-9]{8})?$/
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const queues = new Map()
 
@@ -133,7 +134,7 @@ export function domainManager(root, cfg, api, { request = fetch, wait = delay, c
         const dns = await api(`zones/${zone}/dns_records?name=${encodeURIComponent(host)}`)
         if (!Array.isArray(dns) || dns.length) throw new Error('已有同名 DNS，未覆盖。')
         const item = await api(endpoint, { zone_id: zone, hostname: host, service, environment: 'production' }, 'PUT')
-        if (!id.test(item?.id ?? '') || !own(item, { resource: item.id, host, scope: key })) throw new Error('无法核实 Workers 绑定。')
+        if (typeof item?.id !== 'string' || !bindingId.test(item.id) || !own(item, { resource: item.id, host, scope: key })) throw new Error('无法核实 Workers 绑定。')
         ledger(root, db => db.prepare(`INSERT INTO bindings VALUES (?,?,?,?,?)
           ON CONFLICT(host) DO UPDATE SET resource=excluded.resource,touched=excluded.touched`).run(host, key, item.id, owner, clock()))
         saveCount(all.length + 1)
@@ -170,7 +171,7 @@ export function domainManager(root, cfg, api, { request = fetch, wait = delay, c
     const rows = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE scope=?').all(key))
     let failed = 0
     for (const row of rows) {
-      if (!id.test(row.resource) || !own(all.find(item => item.hostname === row.host), row)) continue
+      if (!bindingId.test(row.resource) || !own(all.find(item => item.hostname === row.host), row)) continue
       try {
         // Yield the queue between deletions. A concurrent publish refreshes
         // touched and must invalidate the snapshot before any remote delete.

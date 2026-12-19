@@ -33,7 +33,7 @@ function fixture(t) {
     if (path.startsWith('zones/' + cfg.zone + '/dns_records?name=')) return state.dns
     if (path === endpoint + '?zone_id=' + cfg.zone) return state.domains.slice()
     if (method === 'PUT' && path === endpoint) {
-      const entry = { ...body, id: (++sequence).toString(16).padStart(32, '0') }
+      const entry = { ...body, id: (++sequence).toString(16).padStart(state.idLength ?? 32, '0') }
       state.domains.push(entry)
       state.writes.push('PUT ' + body.hostname)
       return entry
@@ -135,6 +135,20 @@ test('failed HTTPS retains a retryable binding; only abandoned reservations expi
   f.now += 25 * hour
   await f.manager.reconcile()
   assert.deepEqual(f.writes, ['PUT ' + host, 'DELETE ' + host])
+})
+
+test('40-character Worker binding IDs support reuse and reclamation without relaxing zone IDs', async t => {
+  const f = fixture(t)
+  f.idLength = 40
+  await f.manager.ensureDomain(host, '42/4')
+  await f.manager.ensureDomain(host, '42/4')
+  assert.equal(f.domains[0].id.length, 40)
+  f.now += 25 * hour
+  await f.manager.reconcile()
+  assert.deepEqual(f.writes, ['PUT ' + host, 'DELETE ' + host])
+  assert.throws(() => domainManager(f.root, { ...cfg, zone: 'a'.repeat(40) }), /配置无效/)
+  f.idLength = 39
+  await assert.rejects(f.manager.ensureDomain(host, '42/4'), /无法核实/)
 })
 
 test('scheduled cleanup respects offline sites, deleted sites, PR expiry, and changed ownership', async t => {
