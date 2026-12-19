@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { parseEnv } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -244,6 +245,20 @@ async function configure(root, mode, certificateInput) {
   }
 }
 
+// Load these in the active release, since the original Certbot launcher
+// remains in place across upgrades. Never source the file as root.
+export function certificateEnvironment(root, env = process.env) {
+  const result = { ...env }
+  try {
+    const settings = parseEnv(readFileSync(join(local(root), 'admin.env'), 'utf8'))
+    for (const name of ['PRBEACON_PREVIEW_TUNNEL_ID', 'PREVIEW_HTTPS_PUBLISH', 'DOCKER_CONFIG',
+      'PRBEACON_WORKER_ACCOUNT_ID', 'PRBEACON_WORKER_SERVICE', 'PRBEACON_WORKER_SECRET']) {
+      if (settings[name] && !result[name]) result[name] = settings[name]
+    }
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  return result
+}
+
 export function runDeployment(root, mode, certificateInput) {
   if (certificateInput !== undefined && (typeof certificateInput !== 'string' || Buffer.byteLength(certificateInput) > 128 * 1024)) {
     throw new Error('证书同步输入超过大小限制。')
@@ -251,7 +266,10 @@ export function runDeployment(root, mode, certificateInput) {
   mkdirSync(local(root), { recursive: true, mode: 0o700 })
   const lockOptions = mode === 'sync-certificate' ? ['-w', '120'] : ['-n']
   const result = spawnSync('flock', [...lockOptions, '-E', '75', join(local(root), 'deployment.lock'), process.execPath,
-    modulePath, mode, root], { encoding: 'utf8', input: certificateInput, stdio: ['pipe', 'pipe', 'inherit'] })
+    modulePath, mode, root], {
+    env: mode === 'sync-certificate' && process.getuid?.() ? certificateEnvironment(root) : process.env,
+    encoding: 'utf8', input: certificateInput, stdio: ['pipe', 'pipe', 'inherit'],
+  })
   if (result.error) throw result.error
   if (result.status === 75) throw new Error('已有部署或续期在运行，请稍后再试。')
   const message = result.stdout?.trim() || '部署任务意外结束。'
