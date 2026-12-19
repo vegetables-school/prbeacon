@@ -291,7 +291,7 @@ test('Compose update preserves an existing HTTPS preview and Cloudflare Access s
     const cert = join(config, 'tls/fullchain.pem')
     const key = join(config, 'tls/privkey.pem')
     await exec('openssl', ['req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
-      '-subj', '/CN=' + uploadHost, '-addext', `subjectAltName=DNS:${uploadHost},DNS:*.preview.example.test`,
+      '-subj', '/CN=' + uploadHost, '-addext', `subjectAltName=DNS:${uploadHost},DNS:*.preview.example.test,DNS:*.manual.example.test`,
       '-keyout', key, '-out', cert], cap)
     chmodSync(key, 0o600)
     const projectFiles = ['.env', 'repositories.json', 'tls/fullchain.pem', 'tls/privkey.pem']
@@ -349,6 +349,12 @@ test('Compose update preserves an existing HTTPS preview and Cloudflare Access s
     const hostBindings = join(root, 'state', 'public', '.hosts')
     mkdirSync(hostBindings, { recursive: true })
     symlinkSync('../123/7', join(hostBindings, tunnelPreviewHost))
+    const manualRegistry = join(root, '.local/repository-domains/example.test')
+    mkdirSync(manualRegistry, { recursive: true })
+    writeFileSync(join(manualRegistry, 'manual-manual'), 'manual')
+    const repositoryTls = join(root, 'state/repository-tls')
+    mkdirSync(repositoryTls, { recursive: true, mode: 0o700 })
+    writeFileSync(join(repositoryTls, 'manual.pem'), Buffer.concat([readFileSync(cert), readFileSync(key)]), { mode: 0o600 })
     runDeployment(root, 'restart')
     if (process.env.PRBEACON_ROOTLESS === '1') {
       const security = JSON.parse((await exec('docker', ['info', '--format', '{{json .SecurityOptions}}'], cap)).stdout)
@@ -462,7 +468,7 @@ test('Compose update preserves an existing HTTPS preview and Cloudflare Access s
     const renewed = join(dir, 'renewed.pem')
     const renewedKey = join(dir, 'renewed.key')
     await exec('openssl', ['req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '2',
-      '-subj', '/CN=' + uploadHost, '-addext', `subjectAltName=DNS:${uploadHost},DNS:*.preview.example.test`,
+      '-subj', '/CN=' + uploadHost, '-addext', `subjectAltName=DNS:${uploadHost},DNS:*.preview.example.test,DNS:*.manual.example.test`,
       '-keyout', renewedKey, '-out', renewed], cap)
     const renewedChain = readFileSync(renewed, 'utf8')
     const renewedPrivateKey = readFileSync(renewedKey, 'utf8')
@@ -477,6 +483,8 @@ test('Compose update preserves an existing HTTPS preview and Cloudflare Access s
     })), /证书已更新/)
     assert.notEqual(activeConfig(root), oldActiveConfig)
     ca = Buffer.from(renewedChain)
+    writeFileSync(join(repositoryTls, 'manual.pem'), renewedChain + renewedPrivateKey)
+    runDeployment(root, 'restart')
     originalConfig = configDigests()
     assert.equal(originalConfig[0], sha256(readFileSync(join(config, '.env'))))
     assert.equal(originalConfig[1], sha256(readFileSync(join(config, 'repositories.json'))))
@@ -533,7 +541,39 @@ test('Compose update preserves an existing HTTPS preview and Cloudflare Access s
     cookie = cookieFrom(completed, 'prbeacon_access_session_')
     const sessionFile = join(root, '.local', `admin-ssh-access-session-${adminPort}.json`)
     const savedSession = sha256(readFileSync(sessionFile))
+    const manualHost = 'compose.manual.example.test'
+    const manualArchive = join(dir, 'manual.zip')
+    const uploadManual = async (version, parameters) => {
+      await exec('python3', ['-c',
+        'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1], "w"); ' +
+        'z.writestr("index.html", sys.argv[2]); z.writestr("app.js", "console.log(1)"); z.close()',
+        manualArchive, version], cap)
+      return fetch(`http://127.0.0.1:${adminPort}/api/manual-sites/deploy?` + new URLSearchParams({
+        slug: 'manual.compose', ...parameters,
+      }), { method: 'POST', headers: { Origin: `http://127.0.0.1:${adminPort}`, Cookie: cookie,
+        'Content-Type': 'application/zip' }, body: readFileSync(manualArchive), signal: AbortSignal.timeout(15_000) })
+    }
+    const createdManual = await uploadManual('manual version one', { create: '1' })
+    assert.equal(createdManual.status, 200)
+    const manualSite = await createdManual.json()
+    assert.equal(manualSite.actor, adminUser)
+    assert.equal(manualSite.source, 'admin-manual')
+    assert.equal((await uploadManual('duplicate', { create: '1' })).status, 400)
+    const changedManual = await uploadManual('manual version two', { expected: manualSite.release })
+    assert.equal(changedManual.status, 200)
+    assert.equal((await changedManual.json()).url, manualSite.url)
+    const assertManual = async () => {
+      const page = await request(httpsRequest, { hostname: '127.0.0.1', port: httpsPort, path: '/', ca,
+        servername: manualHost, headers: { Host: manualHost } })
+      assert.equal(page.status, 200)
+      assert.equal(page.text, 'manual version two')
+      const sites = await api('/api/manual-sites')
+      assert.equal(sites.status, 200)
+      assert.ok(JSON.stringify(sites.json()).includes(manualSite.url))
+    }
+    await assertManual()
     const assertCatalog = async () => {
+      await assertManual()
       const response = await api('/api/preview-records?repository=123')
       assert.equal(response.status, 200)
       assert.equal(response.json().records[0]?.record.release, originalRelease)

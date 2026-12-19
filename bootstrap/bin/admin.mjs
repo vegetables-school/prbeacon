@@ -6,12 +6,13 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { certificateNames, hasConfig, readEnv, validateCertificate } from './config.mjs'
-import { cloudflareStatus, serveRepositoryDomains } from './cloudflare-domains.mjs'
+import { cloudflareStatus, previewDomains, serveRepositoryDomains, listManualDomains, createManualDomain } from './cloudflare-domains.mjs'
 import { createAccessLogin, readAccessLogin } from './admin-access-login.mjs'
 import { openAdminAudit } from './admin-audit.mjs'
 import { readRepositories } from './repositories.mjs'
 import { activeConfig } from './deployment.mjs'
 import { hasVerifiedDraftDns, renewalEnabled } from './renewal.mjs'
+import { manualSiteCommand, maxManualUpload } from './admin-manual-sites.mjs'
 import { listPreviews, listProjects, previewHealth, queryPreviewRecords } from './admin-previews.mjs'
 import { readRatePolicy } from './rate-policy.mjs'
 import { monitorResources } from './admin-metrics.mjs'
@@ -24,7 +25,7 @@ const workerPath = fileURLToPath(new URL('./admin-worker.mjs', import.meta.url))
 const digest = (text) => createHash('sha256').update(text).digest()
 const uiRoot = fileURLToPath(new URL('../admin-ui/dist/', import.meta.url))
 const moduleRoot = fileURLToPath(new URL('../../', import.meta.url))
-const pages = new Set(['/', '/previews', '/projects', '/settings', '/updates', '/audit'])
+const pages = new Set(['/', '/previews', '/projects', '/settings', '/updates', '/audit', '/sites'])
 const assetTypes = { js: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', woff2: 'font/woff2', woff: 'font/woff', ttf: 'font/ttf', png: 'image/png' }
 const policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
@@ -165,7 +166,8 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       }
       const active = activeConfig(directory)
       if (active) {
-        activeNames = certificateNames(active, readEnv(active))
+        const activeEnv = readEnv(active)
+        activeNames = certificateNames(active, activeEnv)
         activeDomain = activeNames.every((host, index) => host === names[index])
       }
       if (names.length) {
@@ -243,6 +245,17 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       }
       if (url.pathname === '/api/session') return json(200, access.status(accessCookie))
       if (!authorized()) return json(401, { message: '请先登录管理后台。' })
+      if (url.pathname === '/api/manual-domains') {
+        try { return json(200, listManualDomains(directory)) }
+        catch (error) { return json(400, { message: error.message }) }
+      }
+      if (url.pathname === '/api/manual-sites') {
+        try {
+          return json(200, await manualSiteCommand(directory, url.searchParams.get('view') === 'deleted' ? 'deleted' : 'list'))
+        } catch (error) {
+          return json(error instanceof RangeError ? 400 : 503, { message: error.message })
+        }
+      }
       if (url.pathname === '/api/audit') {
         try {
           return json(200, { events: audit.events({
@@ -374,6 +387,68 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
         response.setHeader('Set-Cookie', access.logout(cookie(request, access.flowCookie)))
         record('logout')
         return json(200, {})
+      }
+      if (path === 'api/worker-usage') {
+        if (busy) return json(409, { message: '后台任务正在运行，请稍后重试。' })
+        busy = true
+        try {
+          const manager = previewDomains(directory)
+          if (!manager) return json(400, { message: '未启用 Workers 域名管理。' })
+          await manager.refreshUsage()
+          return json(200, cloudflareStatus(directory).workers)
+        } catch {
+          return json(502, { message: '无法同步 Workers 用量，请检查配置和读取权限。' })
+        } finally { busy = false }
+      }
+      if (path === 'api/manual-domains') {
+        if (busy || updateResult()?.phase === 'running') return json(409, { message: '后台任务正在运行，请稍后重试。' })
+        const { label, terms } = await readForm(request)
+        if (busy || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
+        busy = true
+        record('manual-domain-create', label?.slice(0, 32), 'requested')
+        try {
+          const domain = await createManualDomain(directory, label, { terms, email: certificateEmail })
+          record('manual-domain-create', label, 'success')
+          return json(200, domain)
+        } catch (error) {
+          record('manual-domain-create', label?.slice(0, 32), 'failed')
+          return json(400, { message: error.message })
+        } finally { busy = false }
+      }
+      if (path === 'api/manual-sites/deploy' || path === 'api/manual-sites/manage') {
+        if (busy || updateResult()?.phase === 'running') return json(409, { message: '后台任务正在运行，请稍后重试。' })
+        let operation = 'deploy'
+        let fields
+        if (path.endsWith('/deploy')) {
+          const length = Number(request.headers['content-length'])
+          if (request.headers['content-type'] !== 'application/zip' || !Number.isSafeInteger(length) || length < 1 || length > maxManualUpload) {
+            response.setHeader('Connection', 'close')
+            return json(413, { message: '请上传不超过 100 MiB 的 ZIP 文件。' })
+          }
+          fields = { slug: url.searchParams.get('slug'),
+            expected: url.searchParams.get('expected') ?? '', create: url.searchParams.get('create') === '1', length }
+        } else {
+          fields = await readForm(request)
+          operation = fields.operation
+          if (!['unpublish', 'reopen', 'delete'].includes(operation)) return json(400, { message: '无效的站点操作。' })
+        }
+        // Identity comes from the verified Access configuration, never from the form.
+        fields.actor = accessLogin.email
+        if (busy || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
+        busy = true
+        const target = typeof fields.slug === 'string' ? fields.slug.slice(0, 65) : ''
+        record('manual-site-' + operation, target, 'requested')
+        try {
+          const site = await manualSiteCommand(directory, operation, fields, operation === 'deploy' ? request : undefined)
+          record('manual-site-' + operation, target, 'success')
+          return json(200, site)
+        } catch (error) {
+          record('manual-site-' + operation, target, 'failed')
+          if (error.status === 429) response.setHeader('Retry-After', String(error.retryAfter))
+          return json(error.status === 429 ? 429 : error instanceof RangeError ? 400 : 503, { message: error.message })
+        } finally {
+          busy = false
+        }
       }
       if (path === 'api/updates/source') {
         const { repository } = await readForm(request)

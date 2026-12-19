@@ -3,12 +3,14 @@ import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } fr
 import { api } from './api'
 const Previews = defineAsyncComponent(() => import('./pages/Previews.vue'))
 const Projects = defineAsyncComponent(() => import('./pages/Projects.vue'))
+const ManualSites = defineAsyncComponent(() => import('./pages/ManualSites.vue'))
 const Settings = defineAsyncComponent(() => import('./pages/Settings.vue'))
 const Updates = defineAsyncComponent(() => import('./pages/Updates.vue'))
 const Audit = defineAsyncComponent(() => import('./pages/Audit.vue'))
 const pages = [
   { path: '/previews', title: '部署预览', icon: '▦', component: Previews },
   { path: '/projects', title: '项目管理', icon: '▤', component: Projects },
+  { path: '/sites', title: '手动站点', icon: '↥', component: ManualSites },
   { path: '/settings', title: '发布配置', icon: '⚙', component: Settings },
   { path: '/audit', title: '操作审计', icon: '♙', component: Audit },
   { path: '/updates', title: '版本更新', icon: '↑', component: Updates },

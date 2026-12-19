@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { domainManager, usageStatus, workerSettings } from '../bin/preview-domains.mjs'
+import { createManualDomain, listManualDomains, grantManualDomain, serveRepositoryDomains } from '../bin/cloudflare-domains.mjs'
+import worker from '../workers/preview.ts'
+
+const cfg = { account: 'a'.repeat(32), zone: 'b'.repeat(32), service: 'preview', domain: 'example.test' }
+const host = 'pr-4.org-repo.example.test'
+const manual = 'web.demos.example.test'
+const hour = 3600_000
+const env = { ROOT_DOMAIN: cfg.domain, ORIGIN_SECRET: 'f'.repeat(64) }
+
+function fixture(t) {
+  const root = mkdtempSync('/tmp/pb-domains-')
+  const path = join(root, 'state/public/.preview-catalog')
+  mkdirSync(path, { recursive: true })
+  const db = new DatabaseSync(join(path, 'metadata.sqlite'))
+  db.exec(`CREATE TABLE preview_records (repository_id TEXT, pr TEXT, entry TEXT, record TEXT);
+    CREATE TABLE manual_sites (slug TEXT, record TEXT, pending TEXT)`)
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }) })
+  const state = { root, db, domains: [], writes: [], dns: [], ready: true, now: Date.UTC(2026, 0, 1, 10), requests: 100 }
+  let sequence = 0
+  const endpoint = 'accounts/' + cfg.account + '/workers/domains'
+  async function api(path, body, method) {
+    if (path === 'graphql') {
+      if (state.requests === null) throw new Error('missing analytics permission')
+      return { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: state.requests } }] }] } }
+    }
+    if (path.startsWith('zones/' + cfg.zone + '/dns_records?name=')) return state.dns
+    if (path === endpoint + '?zone_id=' + cfg.zone) return state.domains.slice()
+    if (method === 'PUT' && path === endpoint) {
+      const entry = { ...body, id: (++sequence).toString(16).padStart(32, '0') }
+      state.domains.push(entry)
+      state.writes.push('PUT ' + body.hostname)
+      return entry
+    }
+    const existing = state.domains.find(d => path === endpoint + '/' + d.id)
+    assert.ok(existing, path)
+    if (method === 'DELETE') {
+      if (existing.hostname === state.failDelete) throw new Error('transient failure')
+      state.writes.push('DELETE ' + existing.hostname)
+      state.domains.splice(state.domains.indexOf(existing), 1)
+    }
+    return existing
+  }
+  const request = async (url, init) => {
+    assert.equal(init.method, 'HEAD')
+    assert.equal(init.redirect, 'manual')
+    return new Response(null, { status: state.ready ? 204 : 503,
+      headers: { 'cf-ray': 'test', 'x-prbeacon-worker': new URL(url).hostname } })
+  }
+  state.manager = domainManager(root, cfg, api, { request, wait: async () => {}, clock: () => state.now })
+  state.status = () => usageStatus(root, cfg, state.now)
+  return state
+}
+
+function configure(t) {
+  const { root } = fixture(t)
+  const dir = join(root, '.local/configurations/config-test')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, '.env'), 'PREVIEW_BASE_DOMAIN=preview.example.test\n', { mode: 0o600 })
+  writeFileSync(join(root, '.local/active-config'), 'config-test')
+  writeFileSync(join(root, '.local/cloudflare-domains.json'), JSON.stringify({ root: cfg.domain, zoneId: cfg.zone }))
+  writeFileSync(join(root, '.local/cloudflare.ini'), 'dns_cloudflare_api_token = fixture', { mode: 0o600 })
+  const vars = { PRBEACON_WORKER_ACCOUNT_ID: cfg.account, PRBEACON_WORKER_SERVICE: cfg.service,
+    PRBEACON_WORKER_SECRET: env.ORIGIN_SECRET, PRBEACON_PREVIEW_TUNNEL_ID: '00000000-0000-4000-8000-000000000001' }
+  for (const [k, v] of Object.entries(vars)) {
+    const prev = process.env[k]
+    t.after(() => { if (prev === undefined) delete process.env[k]; else process.env[k] = prev })
+    process.env[k] = v
+  }
+  writeFileSync(join(dir, 'repositories.json'), JSON.stringify([{ name: 'org/repo', repository_id: 42, owner_id: 17 }]), {mode: 0o600})
+  return { root, vars }
+}
+
+test('Workers groups are local reservations and never order wildcard certificates', async t => {
+  const { root, vars } = configure(t)
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('no external requests'))
+  assert.equal(workerSettings({}), null)
+  assert.throws(() => workerSettings({ ...vars, PRBEACON_WORKER_SECRET: '' }))
+  await createManualDomain(root, 'demos')
+  assert.equal(listManualDomains(root).mode, 'workers')
+  await assert.rejects(createManualDomain(root, 'demos'), /占用/)
+})
+
+test('concurrent reruns reuse bindings, DNS and foreign Workers are never overwritten', async t => {
+  const f = fixture(t)
+  const { ensureDomain } = f.manager
+  await Promise.all([ensureDomain(host, '42/4'), ensureDomain(host, '42/4'), ensureDomain(manual, 'manual/demos.web')])
+  assert.deepEqual(f.writes, ['PUT ' + host, 'PUT ' + manual])
+  await assert.rejects(ensureDomain(host, '43/4'), /占用/)
+  f.domains[0].service = 'foreign'
+  await assert.rejects(ensureDomain(host, '42/4'), /不属于/)
+  f.dns.push({ type: 'CNAME' })
+  await assert.rejects(ensureDomain('other.demos.example.test', 'manual/demos.other'), /同名/)
+  await assert.rejects(ensureDomain('evil.other.test', '42/4'))
+  assert.equal(f.writes.length, 2)
+})
+
+test('zone usage includes unrelated services; quota blocks only new addresses', async t => {
+  const f = fixture(t)
+  const { ensureDomain, reconcile } = f.manager
+  f.domains.push(...Array.from({ length: 99 }, (_, i) => ({ hostname: i + '.example.test', zone_id: cfg.zone })))
+  await ensureDomain(host, '42/4')
+  assert.equal(f.status().domains, 100)
+  assert.equal(f.status().domainWarning, true)
+  await ensureDomain(host, '42/4')
+  await assert.rejects(ensureDomain(manual, 'manual/demos.web'), /额度/)
+  f.domains.splice(0, 99)
+  f.requests = 80000
+  await reconcile()
+  assert.equal(f.status().requests, 80000)
+  assert.equal(f.status().requestWarning, true)
+  f.requests = null
+  await reconcile()
+  assert.equal(f.status().requests, null)
+  assert.equal(f.status().requestWarning, false)
+  f.now += 2 * hour
+  assert.equal(f.status().domains, null)
+})
+
+test('failed HTTPS retains a retryable binding; only abandoned reservations expire after 24h', async t => {
+  const f = fixture(t)
+  f.ready = false
+  await assert.rejects(f.manager.ensureDomain(host, '42/4'), /尚未就绪/)
+  f.now += 23 * hour
+  await f.manager.reconcile()
+  f.ready = true
+  await f.manager.ensureDomain(host, '42/4')
+  assert.equal(f.writes.length, 1)
+  f.now += 25 * hour
+  await f.manager.reconcile()
+  assert.deepEqual(f.writes, ['PUT ' + host, 'DELETE ' + host])
+})
+
+test('scheduled cleanup respects offline sites, deleted sites, PR expiry, and changed ownership', async t => {
+  const f = fixture(t)
+  const { ensureDomain, reconcile } = f.manager
+  await ensureDomain(host, '42/4')
+  await ensureDomain(manual, 'manual/demos.web')
+  f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({
+    previewHost: host, expiresAt: new Date(f.now + 2 * hour).toISOString(), unpublishedAt: 'closed',
+  }))
+  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({host:manual, unpublishedAt:'paused'}))
+  f.now += hour
+  await reconcile()
+  assert.equal(f.writes.length, 2)
+  f.now += hour
+  await reconcile()
+  assert.equal(f.writes.at(-1), 'DELETE ' + host)
+  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({host:manual, deletedAt:'deleted'}))
+  f.domains[0].service = 'other'
+  await reconcile()
+  assert.equal(f.writes.length, 3)
+  f.domains[0].service = cfg.service
+  await reconcile()
+  assert.equal(f.writes.at(-1), 'DELETE ' + manual)
+  await reconcile()
+  assert.equal(f.writes.length, 4)
+})
+
+test('Worker forwards only read requests to the fixed origin, checks source IP and preserves 429', async t => {
+  let ip = '192.0.2.11'
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url, { headers, redirect }) => {
+    calls++
+    assert.equal(url.hostname, 'prbeacon-origin.example.test')
+    assert.equal(redirect, 'manual')
+    assert.equal(headers.get('X-Real-IP'), '192.0.2.11')
+    assert.equal(headers.get('X-Prbeacon-Key'), env.ORIGIN_SECRET)
+    assert.equal(headers.has('cookie') || headers.has('authorization'), false)
+    if (url.pathname === '/') return new Response('', { status: 429, headers: { 'Retry-After': '100' } })
+    return new Response(null, { status: 204, headers: { 'x-prbeacon-edge': 'preview', 'x-prbeacon-client-ip': ip,
+      'x-prbeacon-host': headers.get('x-prbeacon-host') } })
+  })
+  const call = (name, method, path = '/') => worker.fetch(new Request('https://' + name + path, { method, headers: {
+    'CF-Connecting-IP':'192.0.2.11', 'X-Real-IP':'192.0.2.33', Cookie:'test', Authorization:'test', 'X-Prbeacon-Key':'test',
+  }}), env)
+  assert.equal((await call(host,'PUT')).status,405)
+  assert.equal((await call('upload.example.test','GET')).status,404)
+  assert.equal(calls,0)
+  const limited = await call(host,'GET')
+  assert.equal(limited.status,429)
+  assert.equal(limited.headers.get('retry-after'),'100')
+  const probe = () => call(manual,'HEAD','/.well-known/prbeacon-edge')
+  assert.equal((await probe()).headers.get('x-prbeacon-worker'),manual)
+  ip = '192.0.2.99'
+  assert.equal((await probe()).status,502)
+})
+
+test('a failed deletion does not block the next site, and retries retain ownership checks', async t => {
+  const f = fixture(t)
+  await f.manager.ensureDomain(host, '42/4')
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  f.now += 25 * hour
+  await f.manager.refreshUsage()
+  assert.equal(f.domains.length, 2)
+  f.failDelete = host
+  await assert.rejects(f.manager.reconcile(), /重试/)
+  assert.deepEqual(f.domains.map(x => x.hostname), [host])
+  f.failDelete = null
+  const current = join(f.root, 'state/public/42/4/current')
+  mkdirSync(current, { recursive: true })
+  await f.manager.reconcile()
+  assert.equal(f.domains.length, 1)
+  rmSync(current, { recursive: true })
+  await f.manager.reconcile()
+  assert.equal(f.domains.length, 0)
+})
+
+test('private socket routes verified PRs and one-time manual grants to the same Worker', async t => {
+  const { root } = configure(t)
+  const domains = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const path = new URL(url)
+    if (path.hostname === 'api.github.com' && path.pathname === '/repositories/42') {
+      return Response.json({ id: 42, full_name: 'org/repo', owner: { id: 17 },
+        visibility: 'public', private: false, disabled: false })
+    }
+    if (path.pathname === '/.well-known/prbeacon-edge') {
+      return new Response(null, { status: 204, headers: { 'cf-ray': 'fixture', 'x-prbeacon-worker': path.hostname } })
+    }
+    if (path.pathname.endsWith('/graphql')) return Response.json({ data: null })
+    if (path.pathname.endsWith('/dns_records')) return Response.json({ success: true, result: [] })
+    assert.equal(path.pathname, '/client/v4/accounts/' + cfg.account + '/workers/domains')
+    if (options.method === 'GET') return Response.json({ success: true, result: domains })
+    assert.equal(options.method, 'PUT')
+    const item = { ...JSON.parse(options.body), id: String(domains.length + 1).repeat(32) }
+    domains.push(item)
+    return Response.json({ success: true, result: item })
+  })
+  const stop = serveRepositoryDomains(root)
+  t.after(stop)
+  const call = (path, fields = {}) => new Promise((resolve, reject) => {
+    const client = httpRequest({ socketPath: join(root, 'state/domain-provisioning/provision.sock'),
+      method: 'POST', path, headers: { Host: 'localhost', ...fields } }, res => {
+      res.resume()
+      res.once('end', () => resolve(res.statusCode))
+    })
+    client.once('error', reject)
+    client.end()
+  })
+  await createManualDomain(root, 'demos')
+  const grant = grantManualDomain(root, 'demos.web', cfg.domain)
+  const headers = { 'X-Prbeacon-Pr': '4', 'X-Prbeacon-Address': 'pr-4' }
+  assert.equal(await call('/43/org/repo', headers), 403)
+  assert.equal(await call('/42/org/repo', headers), 200)
+  assert.equal(await call('/manual/' + grant.ticket), 204)
+  assert.equal(await call('/manual/' + grant.ticket), 403)
+  assert.deepEqual(domains.map(d => [d.hostname, d.service]), [[host, cfg.service], [manual, cfg.service]])
+})

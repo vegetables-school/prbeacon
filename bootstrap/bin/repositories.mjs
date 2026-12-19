@@ -6,7 +6,7 @@ import { hasConfig } from './config.mjs'
 export const repositoryName = /^[a-z0-9][a-z0-9-]{0,38}\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i
 
 function validateRepositories(repositories) {
-  if (!Array.isArray(repositories) || !repositories.length || repositories.length > 50 ||
+  if (!Array.isArray(repositories) || repositories.length > 50 ||
       repositories.some((repo) => typeof repo?.name !== 'string' || !repositoryName.test(repo.name) ||
         Object.keys(repo).length !== 3 ||
         !Number.isSafeInteger(repo.repository_id) || repo.repository_id <= 0 ||

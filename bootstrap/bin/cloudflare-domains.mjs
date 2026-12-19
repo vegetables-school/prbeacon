@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { chmodSync, chownSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { isIPv4 } from 'node:net'
@@ -8,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 import { hostname, readEnv, replaceFile, stat, validateCertificate } from './config.mjs'
 import { activeConfig, serviceCommand } from './deployment.mjs'
+import { domainManager, workerSettings, usageStatus } from './preview-domains.mjs'
 import { readRepositories, repositoryAllowed, repositoryName } from './repositories.mjs'
 
 const exec = promisify(execFile)
@@ -22,6 +24,78 @@ const socketDir = (root) => join(root, 'state', 'domain-provisioning')
 const enabled = (root) => join(socketDir(root), 'enabled')
 const lineageRoot = '/etc/letsencrypt/live'
 const maximumProvisions = 8
+const manualLabel = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/
+
+export function manualDomainRoot(root) {
+  const config = activeConfig(root)
+  if (!config) throw new Error('请先应用预览域名配置并启动服务。')
+  const env = readEnv(config)
+  const domain = env.PREVIEW_BASE_DOMAIN?.replace(/^preview\./, '')
+  return hostname(domain)
+}
+
+function namespaceRegistry(root, domain) {
+  return join(root, '.local', 'repository-domains', domain)
+}
+
+function manualMode() {
+  if (tunnelTarget()) return workerSettings() ? 'workers' : 'tunnel'
+  return process.env.PRBEACON_ROOTLESS !== '1' && process.env.PRBEACON_ALLOW_DIRECT_ORIGIN === '1' ? 'direct' : 'disabled'
+}
+
+export function listManualDomains(root) {
+  const domain = manualDomainRoot(root)
+  const registry = namespaceRegistry(root, domain)
+  return { mode: manualMode(), rootDomain: domain, domains: stat(registry) ? readdirSync(registry).filter((file) =>
+    file.startsWith('manual-') && manualLabel.test(file.slice(7))).map((file) => {
+      const label = file.slice(7)
+      if (readFileSync(join(registry, file), 'utf8') !== label) throw new Error('二级域名记录无效。')
+      return { label, domain: `${label}.${domain}` }
+    }).sort((a, b) => a.label.localeCompare(b.label)) : [] }
+}
+
+// Only the SSH administrator can invoke this. OIDC domain provisioning retains
+// its independent GitHub repository authorization and cannot create these groups.
+export async function createManualDomain(root, label, options = {}) {
+  if (!manualLabel.test(label ?? '') || ['admin', 'upload', 'preview', 'login', 'www', 'api'].includes(label)) {
+    throw new Error('二级域名需为 1–32 位小写字母、数字或连字符，不能使用系统保留名称。')
+  }
+  const domain = manualDomainRoot(root)
+  const registry = namespaceRegistry(root, domain)
+  mkdirSync(registry, { recursive: true, mode: 0o700 })
+  const assertAvailable = () => {
+    const claimed = readdirSync(registry).filter((file) => repositoryId.test(file) || file.startsWith('manual-'))
+      .some((file) => readFileSync(join(registry, file), 'utf8') === label)
+    if (claimed) throw new Error('二级域名已被手动站点或 GitHub 仓库占用，请选择已有分组或其他名称。')
+  }
+  assertAvailable()
+  const saved = savedSettings(root)
+  const mode = manualMode()
+  if (mode === 'disabled') throw new Error('请先配置 Cloudflare Tunnel，系统不会自动开放源站。')
+  if (saved.root !== domain || !zoneId.test(saved.zoneId ?? '') || !tokenAt(root)) {
+    throw new Error('请先在发布配置中配置当前根域名的 Cloudflare Token 和 Zone ID。')
+  }
+  const request = options.request || ((path, body) => cloudflareRequest(tokenAt(root), path, body))
+  const name = hostname(`${label}.${domain}`)
+  if (name.length > 220) throw new Error('二级域名过长，无法为地址标识预留完整域名长度。')
+  if (mode === 'workers') {
+    // Reserving a group never consumes a Custom Domain.
+    replaceFile(join(registry, 'manual-' + label), label, 0o600)
+    return { label, domain: name }
+  }
+  if (mode === 'tunnel') {
+    await ensureTunnelWildcard(request, saved.zoneId, `*.${name}`, tunnelTarget(), options)
+  } else {
+    if (options.terms !== 'yes') throw new Error('请先确认 Let’s Encrypt 服务条款。')
+    const config = activeConfig(root)
+    await issueCertificate(root, readEnv(config), config, name, options.email, request, saved.zoneId, options)
+  }
+  await checkPreviewHttps(name, options.fetch, mode === 'tunnel')
+  // Recheck after network awaits: another repository may have claimed the name.
+  assertAvailable()
+  replaceFile(join(registry, 'manual-' + label), label, 0o600)
+  return { label, domain: name }
+}
 
 export async function verifyProvisionRepository(id, name, repositories, token, request = fetch) {
   if (!repositoryId.test(id) || !repositoryName.test(name) ||
@@ -51,9 +125,37 @@ function savedSettings(root) {
   return stat(settings(root)) ? JSON.parse(readFileSync(settings(root), 'utf8')) : {}
 }
 
+export function previewDomains(root) {
+  const settings = workerSettings()
+  if (!settings) return null
+  const saved = savedSettings(root)
+  const token = tokenAt(root)
+  if (!token || saved.root !== manualDomainRoot(root) || !zoneId.test(saved.zoneId || '')) {
+    throw new Error('请先保存当前预览根域名的 Cloudflare 配置。')
+  }
+  return domainManager(root, { ...settings, zone: saved.zoneId, domain: saved.root },
+    (path, body, method) => cloudflareRequest(token, path, body, method))
+}
+
+// Only the authenticated admin can issue a single-use grant. The publisher
+// presents it after ZIP validation and cannot choose a different hostname.
+const manualGrants = new Map()
+export function grantManualDomain(root, slug, domain) {
+  const manager = previewDomains(root)
+  if (!manager) return null
+  const [group, address] = slug.split('.')
+  const ticket = randomUUID()
+  const grant = { ticket, root, cancel: () => manualGrants.delete(ticket),
+    bind: () => manager.ensureDomain(`${address}.${group}.${domain}`, 'manual/' + slug) }
+  manualGrants.set(ticket, grant)
+  return grant
+}
+
 export function cloudflareStatus(root) {
   const saved = savedSettings(root)
-  return { tokenConfigured: Boolean(tokenAt(root)), enabled: Boolean(saved.root), root: saved.root ?? '',
+  const settings = workerSettings()
+  const workers = settings && usageStatus(root, { ...settings, zone: saved.zoneId })
+  return { workers, tokenConfigured: Boolean(tokenAt(root)), enabled: Boolean(saved.root), root: saved.root ?? '',
     zoneId: saved.zoneId ?? '', tunnel: Boolean(process.env.PRBEACON_PREVIEW_TUNNEL_ID) }
 }
 
@@ -82,6 +184,12 @@ export async function saveCloudflare(root, { token = '', zone = '', terms }) {
   const verified = zones.find(({ name }) => name === domain)?.id
   if (!zoneId.test(verified ?? '')) throw new Error('Token 无法访问预览域名所在的 Cloudflare 区域。')
   await request(`zones/${verified}/dns_records?per_page=5`)
+  const workers = workerSettings()
+  if (workers) {
+    const zone = zones.find(item => item.id === verified)
+    if (zone.account?.id !== workers.account) throw new Error('Workers 账户与预览区域不一致。')
+    await request(`accounts/${workers.account}/workers/domains?zone_id=${verified}`)
+  }
   mkdirSync(join(root, '.local'), { recursive: true, mode: 0o700 })
   if (token) replaceFile(credentials(root), `dns_cloudflare_api_token = ${token}\n`, 0o600)
   replaceFile(settings(root), JSON.stringify({ root: domain, zoneId: verified }), 0o600)
@@ -89,13 +197,16 @@ export async function saveCloudflare(root, { token = '', zone = '', terms }) {
   restrictSocket(root)
 }
 
-async function cloudflareRequest(token, path, body) {
+async function cloudflareRequest(token, path, body, method = body ? 'POST' : 'GET') {
   const response = await fetch('https://api.cloudflare.com/client/v4/' + path, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000), redirect: 'error',
   })
-  const { success, result } = await response.json()
+  if (method === 'DELETE' && response.status === 204) return
+  const { success, result, result_info: info, data, errors } = await response.json()
+  if (path === 'graphql') return response.ok && !errors?.length ? data : null
+  if (info?.total_count > result?.length && path.includes('/workers/domains')) throw new Error('Workers 域名列表不完整，已停止操作。')
   if (!response.ok || !success) throw new Error(`Cloudflare API 请求失败（HTTP ${response.status}）`)
   return result
 }
@@ -105,7 +216,7 @@ export async function ensureWildcard(request, zone, name, record, beforeWrite = 
   const records = await request(`${path}?name=${encodeURIComponent(name)}&per_page=5`)
   if (records.length && (records.length !== 1 || records[0].name !== name || records[0].type !== record.type ||
       records[0].content !== record.content || records[0].proxied !== record.proxied)) {
-    throw new Error('仓库通配 DNS 记录冲突，请在 Cloudflare 检查。')
+    throw new Error('通配 DNS 记录冲突，请在 Cloudflare 检查。')
   }
   await beforeWrite({ existing: records.length > 0 })
   if (!records.length) await request(path, { name, ...record })
@@ -128,7 +239,7 @@ export async function ensureEdgeCertificate(request, zone, name, { wait = delay,
     if (certificates.length < 50) break
   }
   current ??= existing
-  if (!current) throw new Error('请先在 Cloudflare 配置覆盖仓库域名的边缘证书。')
+  if (!current) throw new Error(`请先在 Cloudflare 配置覆盖 ${name} 的边缘证书。免费通用证书通常只覆盖一级子域名。未下单或写入 DNS。`)
   for (let attempt = 0; ; attempt++) {
     if (current.hosts?.includes(name) && current.status === 'active') return
     if (!pendingCertificate.has(current.status) || !zoneId.test(current.id ?? '') || attempt === attempts || Date.now() >= deadline) {
@@ -139,22 +250,22 @@ export async function ensureEdgeCertificate(request, zone, name, { wait = delay,
   }
 }
 
-async function checkTunnelEdge(host, request = fetch) {
+async function checkPreviewHttps(host, request = fetch, tunnel = true) {
   try {
     const response = await request(`https://prbeacon-edge-check.${host}/.well-known/prbeacon-edge`, {
       method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(6000),
     })
-    if (response.status === 204 && response.headers.has('cf-ray') && response.headers.get('x-prbeacon-edge') === 'preview') return
+    if (response.status === 204 && (!tunnel || response.headers.has('cf-ray')) && response.headers.get('x-prbeacon-edge') === 'preview') return
   } catch {
     // DNS, TLS and origin failures all require the operator to finish the Cloudflare setup.
   }
-  throw new Error('Cloudflare Tunnel 的公网 HTTPS 尚未就绪，请检查通配域名、证书和回源。')
+  throw new Error('公网 HTTPS 尚未就绪，请检查 DNS 传播、证书和回源。可稍后用相同名称重试。')
 }
 
 export function ensureTunnelWildcard(request, zone, name, target, options) {
   const record = { type: 'CNAME', content: target, proxied: true, ttl: 1 }
   return ensureWildcard(request, zone, name, record, ({ existing }) =>
-    existing ? checkTunnelEdge(name.slice(2), options?.fetch) : ensureEdgeCertificate(request, zone, name, options))
+    existing ? checkPreviewHttps(name.slice(2), options?.fetch) : ensureEdgeCertificate(request, zone, name, options))
 }
 
 const reload = (root, config) => serviceCommand(root, config, ['exec', '-T', 'caddy', 'caddy', 'reload',
@@ -194,7 +305,7 @@ function repositoryNamespace(root, domain, id, repository) {
     return previous
   }
   const slug = repository.toLowerCase().replace(/[^a-z\d]+/g, '-').replace(/^-|-$/g, '')
-  const claimed = new Set(readdirSync(registry).filter((name) => repositoryId.test(name))
+  const claimed = new Set(readdirSync(registry).filter((name) => repositoryId.test(name) || name.startsWith('manual-'))
     .map((name) => readFileSync(join(registry, name), 'utf8')))
   const suffix = '-r' + id
   const fallback = slug.slice(0, 63 - suffix.length).replace(/-$/, '') + suffix
@@ -211,6 +322,32 @@ function restrictSocket(root) {
   chmodSync(socket, process.env.PRBEACON_ROOTLESS === '1' ? 0o600 : 0o660)
 }
 
+async function issueCertificate(root, env, config, name, email, request, zone, options = {}) {
+  const lineage = 'prbeacon-repo-' + name
+  const certificate = join(lineageRoot, lineage)
+  if (!email) throw new Error('服务器缺少证书联系邮箱 PR_PREVIEW_CERTIFICATE_EMAIL。')
+  if (process.env.PRBEACON_ROOTLESS === '1' || process.env.PRBEACON_ALLOW_DIRECT_ORIGIN !== '1') {
+    throw new Error('DNS-only 仓库域名需要显式启用直连模式。使用 Cloudflare Tunnel 可保持源站仅本机监听。')
+  }
+  let address = process.env.PR_PREVIEW_PUBLIC_IPV4
+  if (!address) {
+    const upload = await request(`zones/${zone}/dns_records?type=A&name=${encodeURIComponent(env.PREVIEW_UPLOAD_DOMAIN)}`)
+    if (upload.length === 1 && upload[0].name === env.PREVIEW_UPLOAD_DOMAIN && !upload[0].proxied) address = upload[0].content
+  }
+  if (!isIPv4(address ?? '')) throw new Error('找不到上传域名的直连 IPv4，请配置服务公网 IPv4。')
+  await ensureWildcard(request, zone, '*.' + name, { type: 'A', content: address, proxied: false, ttl: 60 })
+  try {
+    await (options.exec || exec)('certbot', ['certonly', '--non-interactive', '--agree-tos', '--email', email, '--keep-until-expiring',
+      '--dns-cloudflare', '--dns-cloudflare-credentials', credentials(root), '--dns-cloudflare-propagation-seconds', '30',
+      '--cert-name', lineage, '-d', '*.' + name], { timeout: 120_000 })
+  } catch {
+    throw new Error('证书签发未完成，请查看服务器 Certbot 日志后重试。')
+  }
+  const install = options.install || installBundle
+  install(root, config, name, certificate)
+  return name
+}
+
 export function serveRepositoryDomains(root, email) {
   if (process.env.PRBEACON_ROOTLESS === '1' && !process.env.PRBEACON_PREVIEW_TUNNEL_ID) return () => {}
   const directory = socketDir(root)
@@ -220,9 +357,12 @@ export function serveRepositoryDomains(root, email) {
   let busy = false
   let activeRequests = 0
   const tunnelRequests = new Map()
-  async function provision(id, repository) {
+  async function provision(id, repository, pr, address) {
     const saved = savedSettings(root)
-    if (!saved.root) return null
+    if (!saved.root) {
+      if (workerSettings()) throw new Error('请先保存 Workers 域名配置。')
+      return null
+    }
     const config = activeConfig(root)
     if (!config) throw new Error('请先应用域名配置。')
     const env = readEnv(config)
@@ -233,6 +373,14 @@ export function serveRepositoryDomains(root, email) {
     const namespace = repositoryNamespace(root, saved.root, id, repository)
     const name = `${namespace}.${saved.root}`
     const tunnel = tunnelTarget()
+    const manager = previewDomains(root)
+    if (manager) {
+      if (!address || !/^[1-9]\d{0,9}$/.test(pr || '') ||
+          (address !== 'pr-' + pr && (!/^[a-z0-9](?:[a-z0-9-]{0,14}[a-z0-9])?$/.test(address || '') ||
+            /^pr-[0-9]+$/.test(address)))) throw new Error('PR 编号或地址标识无效。')
+      await manager.ensureDomain(address + '.' + name, id + '/' + pr)
+      return name
+    }
     if (tunnel) {
       const key = `${tunnel}/${name}`
       if (!tunnelRequests.has(key)) {
@@ -252,7 +400,8 @@ export function serveRepositoryDomains(root, email) {
     if (busy) throw new Error('另一个仓库正在申请证书，请稍后重试。')
     busy = true
     try {
-      return await issueCertificate(saved, env, config, name, lineage, certificate)
+      const [request, zone] = await cloudflareZone(saved)
+      return await issueCertificate(root, env, config, name, email, request, zone)
     } finally {
       busy = false
     }
@@ -268,31 +417,21 @@ export function serveRepositoryDomains(root, email) {
     return [request, zone]
   }
 
-  async function issueCertificate(saved, env, config, name, lineage, certificate) {
-    const [request, zone] = await cloudflareZone(saved)
-    if (process.env.PRBEACON_ROOTLESS === '1' || process.env.PRBEACON_ALLOW_DIRECT_ORIGIN !== '1') {
-      throw new Error('DNS-only 仓库域名需要显式启用直连模式。使用 Cloudflare Tunnel 可保持源站仅本机监听。')
-    }
-    let address = process.env.PR_PREVIEW_PUBLIC_IPV4
-    if (!address) {
-      const upload = await request(`zones/${zone}/dns_records?type=A&name=${encodeURIComponent(env.PREVIEW_UPLOAD_DOMAIN)}`)
-      if (upload.length === 1 && upload[0].name === env.PREVIEW_UPLOAD_DOMAIN && !upload[0].proxied) address = upload[0].content
-    }
-    if (!isIPv4(address ?? '')) throw new Error('找不到上传域名的直连 IPv4，请配置服务公网 IPv4。')
-    await ensureWildcard(request, zone, '*.' + name, { type: 'A', content: address, proxied: false, ttl: 60 })
-    if (!email) throw new Error('服务器缺少证书联系邮箱 PR_PREVIEW_CERTIFICATE_EMAIL。')
-    try {
-      await exec('certbot', ['certonly', '--non-interactive', '--agree-tos', '--email', email, '--keep-until-expiring',
-        '--dns-cloudflare', '--dns-cloudflare-credentials', credentials(root), '--dns-cloudflare-propagation-seconds', '30',
-        '--cert-name', lineage, '-d', '*.' + name], { timeout: 120_000 })
-    } catch {
-      throw new Error('证书签发未完成，请查看服务器 Certbot 日志后重试。')
-    }
-    installBundle(root, config, name, certificate)
-    return name
-  }
-
   const worker = createServer({ headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 1000 }, async (request, response) => {
+    const ticket = /^\/manual\/([a-f0-9-]{36})$/.exec(request.url)?.[1]
+    if (ticket && request.method === 'POST' && request.headers.host === 'localhost') {
+      const grant = manualGrants.get(ticket)
+      if (!grant || grant.root !== root) return response.writeHead(403).end()
+      grant.cancel()
+      try {
+        await grant.bind()
+        response.writeHead(204).end()
+      } catch (error) {
+        grant.error = error
+        response.writeHead(503).end()
+      }
+      return
+    }
     const path = /^\/([1-9]\d{0,19})\/([A-Za-z\d-]+\/[A-Za-z\d_.-]+)$/.exec(request.url)
     if (request.method !== 'POST' || request.headers.host !== 'localhost' || !path || !repositoryName.test(path[2]) ||
         request.headers['transfer-encoding'] || ![undefined, '0'].includes(request.headers['content-length'])) {
@@ -305,7 +444,7 @@ export function serveRepositoryDomains(root, email) {
     }
     activeRequests++
     try {
-      const name = await provision(path[1], path[2])
+      const name = await provision(path[1], path[2], request.headers['x-prbeacon-pr'], request.headers['x-prbeacon-address'])
       if (name === false) response.writeHead(403).end()
       else response.end(name ?? '')
     } catch (error) {
@@ -319,7 +458,14 @@ export function serveRepositoryDomains(root, email) {
   worker.on('error', (error) => console.error('仓库域名服务不可用：%s', error.message))
   worker.listen(socket, () => restrictSocket(root))
   worker.unref()
+  async function syncDomains() {
+    try {
+      if (savedSettings(root).root) await previewDomains(root)?.reconcile()
+    } catch (error) { console.error('Workers 域名同步失败：%s', error.message) }
+  }
+  void syncDomains()
   const refresh = setInterval(() => {
+    void syncDomains()
     if (busy || process.env.PRBEACON_ROOTLESS === '1') return
     try {
       const config = activeConfig(root)

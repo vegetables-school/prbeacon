@@ -80,6 +80,38 @@ node bootstrap/bin/prbeacon.mjs init
 
 从旧预览版迁移时，需要一次性升级运行中的后台和 systemd 启动入口指向的 `admin-service.mjs`。旧后台只查询 GitHub Releases，旧启动入口也无法从 GHCR 下载。迁移前请备份部署目录，继续使用原有配置、证书、会话和预览数据。操作步骤见 [现有服务器的手动部署与回滚](bootstrap/README.md#现有服务器的手动部署与回滚)。
 
+## 共用 Workers 预览域名（可选）
+
+启用后，PR 和手动站点共用一个 Worker，按完整主机名分别绑定。例如 `pr-4.org-repo.example.com` 和 `web.demos.example.com` 各占一个 Custom Domain。管理员创建分组不占额度。CI 配置、OIDC、上传入口、管理登录均保持原样。没有配置 Workers 时继续使用原有域名流程。
+
+1. 在独立预览区域使用 [Worker 源码](bootstrap/workers/preview.ts) 和 [Wrangler 示例](bootstrap/workers/wrangler.toml)。把 `ROOT_DOMAIN` 改为已应用的预览根域名。只使用专用 Worker，关闭 workers.dev 和预览 URL。运行时 Secret `ORIGIN_SECRET` 使用随机 32 字节的小写十六进制值，禁止写进源码、明文示例或 CI 日志。
+2. 在同一区域把 `prbeacon-origin.<根域名>` 单独路由到已有预览 Tunnel，保留 HTTP Host。使用本地 Caddy 的 HTTPS 端口，TLS 的 `originServerName` 填源站证书覆盖的主机名。保持源站端口仅本机监听，配置可信代理，不要把回源域名也绑定到 Worker。禁止对此入口启用公共缓存。
+3. 在后台服务的私有环境中同时设置 `PRBEACON_PREVIEW_TUNNEL_ID`、`PRBEACON_WORKER_ACCOUNT_ID`、`PRBEACON_WORKER_SERVICE`（与 Wrangler 名称一致）及 `PRBEACON_WORKER_SECRET`（同上）。后台保存目标区域的 Cloudflare Token 和 Zone ID。令牌仅授权目标账户的 Workers 域名管理、账户用量读取，以及目标区域和 DNS 读取。Workers 管理权限可能覆盖同账户其他服务，宜使用独立账户。应用服务配置后使 Caddy 和发布器加载新参数。只在服务端设置这些内容。
+4. 发布时先校验归属和产物，再绑定精确域名，等待 HTTPS 探测确认真实 IP 与原主机名。失败保留旧内容，可用相同地址重试。现有同名 DNS、未登记的旧绑定和其他 Worker 一律不接管。已有 CNAME 的历史地址要单独安排迁移，否则重新发布该地址会被拒绝。不会自动购买 ACM、修改套餐或开放源站。
+
+**设置 → Cloudflare 预览域名** 显示区域绑定数和账户当天 Workers 请求估计值。按 100 个域名、每日 100,000 次请求预警，达到任一上限的 80% 即提示。请求量来自账户分析，按 UTC 统计，可能有延迟，静态资源也可能计入。缺少数据时显示未知。域名满额时仍允许更新已绑定的站点。请求额度耗尽可能影响全部预览。
+
+管理服务启动及每小时核对一次。在 `.local/worker-domains.sqlite` 记录本服务创建的资源 ID 和归属，随私有配置备份。回收前核对部署目录、发布目录下的 SQLite 记录和远端绑定。普通下线保留域名。删除、到期下线或失去资格下线后，最近一次绑定检查至少已过一小时才回收。未发布成功且没有部署记录的绑定等待 24 小时。回收只解除本服务拥有的 Custom Domain，不删除共享证书、独立 DNS 或本地历史。无法核实时保留并重试。原有 30 天产物清理与 PR 关闭 7 天后下线策略不变。
+
+## 管理员手动部署独立站点
+
+通过 SSH 打开本机后台并完成现有 Cloudflare Access MFA 后，进入「手动站点」。先点击「创建二级域名」，在弹窗输入分组（例如 `demos`），Workers 模式先登记分组，首次部署时自动配置对应地址。通配模式会在创建分组时验证 DNS 和 HTTPS 回源。已有分组可直接选择。同一个分组可创建多个地址，地址标识与二级域名分组分别支持 1–32 位小写字母、数字或连字符，首尾为字母或数字。
+
+点击「新建站点」，选择二级域名、填写地址标识并选择 ZIP，点击「新建并部署」。例如预览根域名为 `example.com`，分组为 `demos`，地址标识为 `web`，固定地址为 `https://web.demos.example.com/`。完整地址加粗显示在地址标识上方；站点名称字段已移除。域名分组与 GitHub 仓库域名共享占用登记，冲突时拒绝创建，避免影响原 OIDC 预览。
+
+未启用 Workers 时，域名配置跟随当前服务器模式。相同 DNS 记录直接复用，冲突时停止。签发或回源失败时保留已创建的记录，可用相同名称重试。
+
+- Cloudflare Tunnel（Rootless 唯一支持的方式）自动创建代理通配 CNAME。新记录先检查现有边缘证书是否覆盖 `*.demos.example.com`，签发中会短暂等待。已有记录直接验证 HTTPS。普通全托管区域的 [Universal SSL](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/) 通常仅覆盖到 `*.example.com`。不会订购证书、切换套餐或自动开放源站。
+- 已显式开启直连的非 Rootless 服务（`PRBEACON_ALLOW_DIRECT_ORIGIN=1` 且未使用 Tunnel）需配置证书邮箱、Certbot 与 Cloudflare DNS 插件。确认条款后创建公开源站 IP 的通配 A 记录，通过 DNS-01 免费申请或复用 Let’s Encrypt 证书。复用仓库的证书校验、Caddy 热加载和每小时同步，续签依赖已有 Certbot 定时任务。源站证书无法代替 Cloudflare 边缘证书。
+
+无需 GitHub 仓库或 PR；仓库白名单留空时拒绝全部 OIDC，仅允许已登录管理员手动部署。
+
+ZIP 根目录须有非空 `index.html`。后台只接受已登录、同源、长度明确的 ZIP 请求，身份由验证过的 Access 配置提供。上传以流传入现有发布容器，通过与 OIDC 上传相同的 ZIP 解包器校验，不在宿主机解包或执行上传的代码。限制为 ZIP 100 MiB、解压 300 MiB、5,000 项，拒绝目录穿越、隐藏路径、重复路径、符号链接及特殊文件。每个手动站点复用仓库存储配额（默认 5 GiB），同时计入全局容量及磁盘预留。所有手动站点共用一份管理员每日上传额度，额度沿用「每个 GitHub 所属方每日上传上限」，计数独立于 GitHub，默认 100 次。公开页面复用现有每日 IP / 每小时站点限流，JS、CSS 等静态资源不计页面访问额度。
+
+站点管理支持「更新 ZIP」「下线」「重新开启」「删除」。更新沿用原地址，失败保留上一版，过期或并发操作基于部署版本核对。删除清除所有版本，主列表隐藏，删除记录保留原地址、发布者、ZIP SHA-256、部署时间和删除时间；标识保持占用，防止旧链接被重新分配。成功部署的产物 30 天到期，由现有每日清理任务清理；访问、下线和重新开启不会延长期限。来源统一标记为「管理员手动部署」，后台操作进入现有审计日志。
+
+手动站点元数据存放于现有 `metadata.sqlite` 的独立 `manual_sites` / `manual_deletions` 表，产物位于 `state/public/manual/<分组>.<地址标识>/`，不写入 GitHub PR 记录、不冒用 OIDC 构建证明。新接口仅位于 SSH 后台，公网 CI 上传路由不增加手动上传入口。分组查询与创建使用已登录同源的 `/api/manual-domains`。查询使用 `GET /api/manual-sites`（删除历史为 `?view=deleted`）；管理使用同源、已登录的 `POST /api/manual-sites/manage`。网页预览执行的 JavaScript 仍应视为不可信内容。
+
 ## GitHub Actions 接入
 
 「项目管理」按已接入的仓库同步 GitHub 上的开放 PR，并展示已部署版本的提交和固定预览地址。关闭或合并后可在「已归档」查看部署记录，已删除的部署进入「删除记录」。CI 仍负责提交静态产物，GitHub Actions 构建包过期不会删除已发布的预览。
@@ -133,7 +165,7 @@ python3 -m unittest discover -s tests
 node --test bootstrap/test/deployment.test.mjs
 ```
 
-设置 `CADDY_BIN` 和 `DUFS_BIN` 后，Python 测试还会使用真实 Caddy、Dufs 和 HTTPS，配合本机模拟的 GitHub OIDC 与 PR API，验证两个仓库各自上传、匿名查看、跨仓库拒绝和有效性校验。
+设置 `CADDY_BIN` 和 `DUFS_BIN` 后，Python 测试还会使用真实 Caddy、Dufs 和 HTTPS，配合本机模拟的 GitHub OIDC 与 PR API，验证两个仓库各自上传、匿名查看、跨仓库拒绝和有效性校验。 手动站点测试同时覆盖 ZIP 解包拒绝、容量、发布中断恢复、并发列表、固定地址更新及删除记录；HTTPS 测试验证手动站点的页面 429、静态资源放行、CI 上传不受影响，以及空仓库白名单拒绝全部 OIDC。Node 测试复用现有 Access 签名测试，检查手动接口的登录、同源和公网隔离，并通过只接受固定命令的测试适配器运行真实 Python 发布模块。
 
 版本更新端到端测试在 Linux 上使用本机 Docker Compose。它模拟 GitHub Releases、GHCR 和 Cloudflare Access 签名身份，再用独立 Compose 项目验证成功安装、健康检查失败后的回滚，以及原 HTTPS 预览、静态资源和同一会话仍可用。管理后台与 HTTPS 测试入口只绑定随机本机端口。先构建后台，再运行：
 
@@ -142,5 +174,14 @@ npm --prefix bootstrap/admin-ui ci
 npm --prefix bootstrap/admin-ui run build
 node --test bootstrap/test/e2e/version-updates.test.mjs
 ```
+
+该测试还通过真实后台 HTTP 接口上传 ZIP，新建独立站点、拒绝重名并更新原地址，随后确认升级和回滚没有丢失手动站点。手动发布与 OIDC 的 Compose 共存测试只能在可丢弃的本地 Linux 虚拟机中运行：
+
+```sh
+mkdir -p "$HOME/prbeacon-acceptance"
+TMPDIR="$HOME/prbeacon-acceptance" PRBEACON_COMPOSE_TEST=1 python3 -m unittest tests.test_compose_manual -v
+```
+
+它复用生产 Compose 的网络、挂载和资源限制，启动真实 Caddy、Dufs、发布器，验证跨挂载点发布、恶意 ZIP 拒绝及原站保留、两个仓库 OIDC 上传和跨仓库拒绝。测试临时目录应放在磁盘上，保留正常的磁盘预留保护，避免小容量 `/tmp` 内存盘触发 507。仅 GitHub 身份、API 与产物来自本地签名夹具；这不替代真实 GitHub Actions 的线上验收。测试身份服务需要对容器可达，故不要在生产服务器运行此测试。
 
 Rootless 的真实 IP、证书续期同步和更新回滚验收见 [运维与验收说明](docs/rootless-acceptance.md)。

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -128,7 +128,12 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.equal((await local('/', { host: accessLogin.host, 'cf-access-jwt-assertion': token() })).status, 403)
   assert.equal((await local('/complete-login', { origin }, {})).status, 401)
   assert.equal((await local('/api/preview-records')).status, 401)
-  for (const path of ['/', '/healthz', '/assets/main.js', '/api/config', '/api/session', '/api/preview-records', '/projects']) {
+  assert.equal((await local('/api/manual-sites')).status, 401)
+  assert.equal((await local('/api/manual-domains')).status, 401)
+  assert.equal((await local('/api/manual-domains', { origin }, { label: 'demo' })).status, 401)
+  assert.equal((await local('/api/manual-sites/deploy', { origin }, {})).status, 401)
+  assert.equal((await local('/api/manual-sites/manage', { origin }, {})).status, 401)
+  for (const path of ['/', '/healthz', '/assets/main.js', '/api/config', '/api/session', '/api/preview-records', '/projects', '/api/manual-sites', '/api/manual-domains', '/sites']) {
     assert.equal((await remote(path, token())).status, 404, path)
   }
   assert.equal((await remote('/login', token(), { origin: publicOrigin }, {})).status, 404)
@@ -162,6 +167,10 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   const [cleared, session] = cookies(completions.find((entry) => entry.status === 200))
   assert.match(cleared, /=$/)
   const headers = { cookie: session }
+  for (const route of ['/api/manual-sites/deploy', '/api/manual-sites/manage', '/api/manual-domains', '/api/worker-usage']) {
+    assert.equal((await local(route, { ...headers, origin: publicOrigin }, {})).status, 403)
+    assert.equal((await remote(route, token(), { origin: publicOrigin }, {})).status, 404)
+  }
   const ghcr = { repository: 'example-org/prbeacon', username: 'fixture-reader', token: 'ghp_fixture' }
   const credentialPath = '/api/updates/ghcr-credentials'
   assert.equal((await remote(credentialPath, token(), { origin: publicOrigin }, ghcr)).status, 404)
@@ -222,6 +231,14 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.equal(status.role, 'owner')
   assert.ok(status.sessionRemainingMs > 0 && status.sessionRemainingMs <= 300_000)
   assert.equal((await local('/api/config', headers)).status, 200)
+  const applied = join(directory, '.local/configurations/config-Domain')
+  await mkdir(applied, { recursive: true })
+  await writeFile(join(applied, '.env'), 'PREVIEW_BASE_DOMAIN=preview.applied.example.test\n', { mode: 0o600 })
+  await writeFile(join(directory, '.local/active-config'), 'config-Domain')
+  await writeFile(join(directory, '.env'), 'PREVIEW_ROOT_DOMAIN=draft.example.test\n', { mode: 0o600 })
+  const domains = JSON.parse((await local('/api/config', headers)).body)
+  assert.equal(domains.previewDomain, 'draft.example.test')
+  assert.equal(JSON.parse((await local('/api/manual-domains', headers)).body).rootDomain, 'applied.example.test', 'domain groups use applied configuration, not the unsaved draft')
   assert.equal((await local('/api/accounts', headers)).status, 404)
   assert.equal((await local('/api/admin-access/import', { ...headers, origin }, {})).status, 404)
   assert.equal((await remote('/api/config', token(), headers)).status, 404)

@@ -35,8 +35,8 @@ class AuthorizationError(Exception):
 
 def load_repositories(path):
     entries = json.loads(path.read_text())
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
-        raise ValueError("Expected 1–50 allowed GitHub repositories")
+    if not isinstance(entries, list) or not 0 <= len(entries) <= 50:
+        raise ValueError("Expected 0–50 allowed GitHub repositories")
     repositories = {}
     names = set()
     for entry in entries:

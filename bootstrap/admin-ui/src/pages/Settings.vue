@@ -12,6 +12,7 @@ const repositoryDraft = ref('')
 const repositoryError = ref('')
 const repositoryName = /^[a-z0-9][a-z0-9-]{0,38}\/(?!\.{1,2}$)[a-z0-9_.-]{1,100}$/i
 const dns = reactive({ dnsKey: '', dnsSecret: '', terms: false })
+const workers = computed(() => config.value?.cloudflare?.workers)
 const cloudflare = reactive({ token: '', zone: '', terms: false })
 const cam = reactive({ uin: '', domains: '' })
 const busy = ref('')
@@ -26,6 +27,15 @@ const updateError = ref('')
 const ghcrForm = reactive({ username: '', token: '' })
 const canSaveGhcr = computed(() => Boolean(config.value?.updateSource?.repository &&
   ghcrForm.username.trim() && ghcrForm.token.trim() && !busy.value))
+
+async function refreshUsage() {
+  if (busy.value) return
+  busy.value = 'worker-usage'
+  try {
+    config.value.cloudflare.workers = await api('/api/worker-usage', {})
+  } catch (failure) { handle(failure) }
+  finally { busy.value = '' }
+}
 
 async function saveGhcr() {
   if (!canSaveGhcr.value) return
@@ -71,7 +81,7 @@ const plan = computed(() => {
   if (!preview) return []
   return [
     { label: 'CI 上传地址', address: `https://upload.${upload}`, detail: '将此地址填入 PREVIEW_UPLOAD_URL。' },
-    { label: 'PR 预览域名', address: `*.preview.${preview}`, detail: `例如 pr-1-r123.preview.${preview}` },
+    workers.value ? { label: '预览地址示例', address: `pr-1.org-repo.${preview}`, detail: 'PR 与手动站点按完整域名绑定。' } : { label: 'PR 预览域名', address: `*.preview.${preview}`, detail: `例如 pr-1-r123.preview.${preview}` },
   ]
 })
 const resources = computed(() => {
@@ -219,10 +229,6 @@ function save() {
     return
   }
   if (!addRepositories(repositoryDraft.value)) return
-  if (!form.repositories.length) {
-    repositoryError.value = '请至少添加一个 GitHub 仓库（owner/repo）。'
-    return
-  }
   action('save', { ...form, repositories: form.repositories.join('\n') })
 }
 
@@ -291,7 +297,7 @@ onMounted(load)
                 <dd class="muted">{{ detail }}</dd>
               </div>
             </dl>
-            <t-form-item label="允许发布的 GitHub 仓库" name="repositories" required>
+            <t-form-item label="允许发布的 GitHub 仓库（可选）" name="repositories">
               <div class="owner-field">
                 <t-tag-input :value="form.repositories" :input-value="repositoryDraft" excess-tags-display-type="break-line"
                   :disabled="Boolean(busy)" :status="repositoryError ? 'error' : 'default'"
@@ -304,7 +310,7 @@ onMounted(load)
                   </template>
                 </t-tag-input>
                 <small v-if="repositoryError" class="owner-error" role="alert">{{ repositoryError }}</small>
-                <small v-else class="muted">按 Enter 添加，支持粘贴多行。每个公开仓库需单独登记。</small>
+                <small v-else class="muted">按 Enter 添加，每个公开仓库需单独登记。留空关闭全部 CI 上传，仍可使用手动站点。</small>
               </div>
             </t-form-item>
             <div class="settings-actions">
@@ -364,15 +370,27 @@ onMounted(load)
           </template>
         </t-card>
       </div>
-      <t-card title="Cloudflare 仓库预览域名" :bordered="false" class="service-card">
-        <p class="settings-hint muted">每个仓库首次发布时自动配置通配解析和证书，例如 <code>pr-4.owner-repo.{{ config.previewDomain || 'example.com' }}</code>。预览别名沿用原设置。</p>
+      <t-card title="Cloudflare 预览域名" :bordered="false" class="service-card">
+        <template v-if="workers">
+          <p class="settings-hint muted">PR 和手动站点共用 {{ workers.service }}。每个新地址绑定一个域名，更新时复用。删除或到期后自动回收绑定。</p>
+          <div class="settings-actions">
+            <t-tag :theme="workers.domainWarning ? 'warning' : 'default'">区域域名 {{ workers.domains ?? '未知' }} / {{ workers.domainLimit }}</t-tag>
+            <t-tag :theme="workers.requestWarning ? 'warning' : 'default'">账户今日请求 {{ workers.requests ?? '未知' }} / {{ workers.requestLimit }}</t-tag>
+            <t-button variant="outline" size="small" :loading="busy === 'worker-usage'" :disabled="Boolean(busy) || !config.cloudflare.enabled" @click="refreshUsage">刷新用量</t-button>
+            <span class="muted">每小时同步 · 请求量按 UTC 日估算</span>
+          </div>
+          <t-alert v-if="workers.domainWarning || workers.requestWarning" theme="warning" message="Workers 用量已达免费额度的 80% 或以上。域名满额时暂停新建，请求耗尽后访问可能中断。不会自动升级。" />
+          <p v-if="workers.domains == null || workers.requests == null" class="muted">统计未同步或权限不足，请检查域名读取和账户分析权限。</p>
+        </template>
+        <p v-else class="settings-hint muted">每个仓库首次发布时自动配置通配解析和证书，例如 <code>pr-4.owner-repo.{{ config.previewDomain || 'example.com' }}</code>。预览别名沿用原设置。</p>
         <div class="settings-actions">
           <t-tag :theme="config.cloudflare?.tokenConfigured ? 'success' : 'default'" variant="light">{{ config.cloudflare?.tokenConfigured ? 'Token 已配置' : 'Token 未配置' }}</t-tag>
           <t-tag v-if="config.cloudflare?.enabled" theme="success" variant="light">{{ config.cloudflare.root }} 已启用</t-tag>
           <t-tag v-if="config.cloudflare?.tunnel" theme="primary" variant="light">Tunnel 模式</t-tag>
           <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer">创建 Cloudflare API Token</a>
         </div>
-        <p class="settings-hint muted">授权范围限于预览域名所在区域，权限为 Zone DNS Edit。<template v-if="config.cloudflare?.tunnel">Tunnel 模式还需要 SSL and Certificates Write，并先在 Cloudflare 启用 Advanced Certificate Manager。</template> Zone ID 可从 Cloudflare 域名概览复制。</p>
+        <p v-if="workers" class="settings-hint muted">仅授权目标账户的 Workers 域名管理、账户分析读取，以及预览区域和 DNS 读取。无需购买 ACM。</p>
+        <p v-else class="settings-hint muted">授权范围限于预览区域。直连需 DNS 编辑权限，Tunnel 通配模式需 DNS 编辑和证书读取权限。复用已有证书，不自动订购。</p>
         <t-form :data="cloudflare" label-align="top" :disabled="Boolean(busy)" @submit="action('save-cloudflare', { ...cloudflare, terms: cloudflare.terms ? 'yes' : '' })">
           <t-form-item label="Cloudflare API Token" name="token" :required="!config.cloudflare?.tokenConfigured">
             <t-input v-model="cloudflare.token" type="password" autocomplete="new-password" :placeholder="config.cloudflare?.tokenConfigured ? '已配置，留空沿用' : '粘贴 API Token'" />
@@ -394,7 +412,7 @@ onMounted(load)
           <t-form-item label="每个 PR 每小时的页面访问总量" name="previewPerPrHour" tips="合计所有 IP 的页面访问。填 0 可关闭此上限。">
             <t-input-number v-model="ratePolicy.previewPerPrHour" :min="0" :max="1000000" :step="1" />
           </t-form-item>
-          <t-form-item label="每个 GitHub 仓库的每日上传" name="uploadsPerOwnerDay" tips="同一所属方的所有仓库共用额度。">
+          <t-form-item label="每日上传上限" name="uploadsPerOwnerDay" tips="GitHub 按所属方共享额度；管理员手动上传使用独立的一份同额额度，互不占用。">
             <t-input-number v-model="ratePolicy.uploadsPerOwnerDay" :min="0" :max="1000000" :step="1" />
           </t-form-item>
           <p class="settings-hint muted">按 UTC 整点或零点重置。0 表示关闭。JS、CSS 和图片不占页面额度。</p>
@@ -441,7 +459,7 @@ onMounted(load)
           </template>
         </dl>
         <div class="dialog-actions">
-          <t-button :disabled="!config.repositories || !config.certificate || (config.certificateError && !config.activeDomain) || domainsChanged || repositoriesChanged || Boolean(busy)" @click="action('apply')">应用配置并启动</t-button>
+          <t-button :disabled="!config.certificate || (config.certificateError && !config.activeDomain) || domainsChanged || repositoriesChanged || Boolean(busy)" @click="action('apply')">应用配置并启动</t-button>
           <t-button variant="outline" :disabled="!config.activeNames?.length || Boolean(busy)" @click="action('restart')">重启服务</t-button>
           <t-button variant="outline" :loading="busy === 'status'" :disabled="Boolean(busy)" @click="action('status')">运行诊断</t-button>
         </div>

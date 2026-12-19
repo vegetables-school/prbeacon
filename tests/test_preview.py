@@ -41,6 +41,28 @@ class PublisherTests(unittest.TestCase):
         return publish.publish(self.incoming, self.releases, Repository(self.repository, "101", "52", "main"),
                                Publication(**payload), **options)
 
+    @patch.object(publish, "verify_head", return_value={})
+    @patch.object(publish, "DomainConnection")
+    def test_workers_provisioning_uses_original_address(self, connection, _):
+        path = self.root / "provision.sock"
+        with patch.dict(os.environ, PREVIEW_DOMAIN_SOCKET=str(path), PREVIEW_REPOSITORY_ROOT="example.test",
+                        PREVIEW_WORKER_DOMAINS="1"):
+            payload = self.package("10-1")
+            with self.assertRaises(publish.PublicationError):
+                self.promote(payload)
+            path.with_name("enabled").write_text("example.test")
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"demo-cherry-markdown.example.test"
+            host = self.promote(dict(payload, alias="docs"))
+            self.assertEqual(host, "docs.demo-cherry-markdown.example.test")
+            self.assertEqual(self.promote(self.package("11-1")), host)
+            connection.return_value.request.assert_called_with(
+                "POST", "/101/demo/cherry-markdown", headers={"X-Prbeacon-Pr": "42", "X-Prbeacon-Address": "docs"})
+            response.status = 503
+            with self.assertRaises(publish.PublicationError):
+                self.promote(self.package("12-1"))
+
     def test_preview_alias_hostname_constraints(self):
         payload = self.package("10-1")
         for alias in ("a", "dark--mode", "a" * 16):

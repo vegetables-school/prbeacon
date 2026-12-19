@@ -22,10 +22,10 @@ async function execute({ action, directory, fields, certificateEmail, port }) {
     checkDeploymentDirectory(directory)
     const env = panelConfig(readEnv(directory), fields)
     const previousRepositories = readRepositories(directory)
-    const repositories = fields.repositories?.trim() ? await resolveRepositories(fields.repositories, previousRepositories) : previousRepositories
+    const repositories = fields.repositories === undefined ? previousRepositories : fields.repositories.trim() ? await resolveRepositories(fields.repositories, previousRepositories) : []
     writePanelConfig(directory, env, repositories)
     return repositories.length ? '配置已保存。证书就绪后可以应用配置并启动。'
-      : '域名已保存。现在可以配置解析并绑定证书，启用上传前请填写 GitHub 仓库 owner/repo。'
+      : '配置已保存。当前仅允许管理员手动部署，GitHub CI 上传已关闭。'
   }
 
   if (action === 'apply' || action === 'restart') return runDeployment(directory, action)

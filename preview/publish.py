@@ -303,20 +303,22 @@ class DomainConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def repository_hostname(pr_root, repository, publication):
+def provision_host(repository_id, repository_name, pr, address):
     path = os.environ.get("PREVIEW_DOMAIN_SOCKET")
-    if not path:
-        return None
+    root = os.environ.get("PREVIEW_REPOSITORY_ROOT")
     try:
-        enabled = Path(path).with_name("enabled").read_text(encoding="ascii")
+        enabled = Path(path).with_name("enabled").read_text(encoding="ascii") if path else None
     except FileNotFoundError:
-        return None
-    root = os.environ["PREVIEW_REPOSITORY_ROOT"]
-    if enabled != root:
+        enabled = None
+    if not enabled or enabled != root:
+        if os.environ.get("PREVIEW_WORKER_DOMAINS") == "1":
+            raise PublicationError(HTTPStatus.SERVICE_UNAVAILABLE, "Workers domain service is not ready")
         return None
     conn = DomainConnection(path)
     try:
-        conn.request("POST", f"/{repository.repository_id}/{repository.name}")
+        conn.request("POST", f"/{repository_id}/{repository_name}", headers={
+            "X-Prbeacon-Pr": pr, "X-Prbeacon-Address": address,
+        })
         response = conn.getresponse()
         name = response.read(256).decode("ascii")
         namespace, dot, domain = name.partition(".")
@@ -328,8 +330,14 @@ def repository_hostname(pr_root, repository, publication):
     finally:
         conn.close()
 
+    return f"{address}.{name}"
+
+
+def repository_hostname(pr_root, repository, publication):
     alias = read_record(pr_root, HOST_BINDING).get("alias", publication.alias)
-    host = f"{alias or f'pr-{publication.pr}'}.{name}"
+    host = provision_host(repository.repository_id, repository.name, publication.pr, alias or f"pr-{publication.pr}")
+    if not host:
+        return None
     hosts = pr_root.parent.parent / ".hosts"
     hosts.mkdir(exist_ok=True)
     route = hosts / host
@@ -567,6 +575,8 @@ def scheduled_cleanup(incoming, releases, repositories, maintenance):
             continue
         try:
             cleanup(incoming, releases, load_repositories(repositories), lookup, fallback_cursors)
+            from preview.manual import cleanup as cleanup_manual
+            cleanup_manual(incoming, releases)
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f"Preview cleanup failed: {error}", file=sys.stderr)
         backoff = lookup.retry_at - time.time()
@@ -592,8 +602,18 @@ def main():
                 return
             parser.exit(1, "Preview update is in progress\n")
         try:
+            def check_reopen(repo, pr, sha):
+                name = verify_reopen(repo, pr, sha, load_repositories(args.repositories))
+                directory = args.releases / repo / pr
+                host = read_record(directory, REPOSITORY_HOST_BINDING).get("host")
+                if host and os.environ.get("PREVIEW_WORKER_DOMAINS") == "1":
+                    address = read_record(directory, HOST_BINDING).get("alias") or f"pr-{pr}"
+                    if provision_host(repo, name, pr, address) != host:
+                        raise ValueError("原预览域名无法恢复。")
+                return name
+
             manage_preview(args.incoming, args.releases, *args.manage, base_domain=os.environ.get("PREVIEW_BASE_DOMAIN"),
-                           verify_reopen=lambda repo, pr, sha: verify_reopen(repo, pr, sha, load_repositories(args.repositories)))
+                           verify_reopen=check_reopen)
         except (ValueError, OSError, PublicationError, sqlite3.Error) as error:
             if args.manage_json:
                 message = str(error) if isinstance(error, ValueError) else (
@@ -676,6 +696,7 @@ def main():
                 status, message = HTTPStatus.BAD_REQUEST, "Invalid publication metadata"
             except (OSError, sqlite3.Error) as error:
                 if getattr(error, "errno", None) == errno.ENOSPC:
+                    self.log_error("Upload storage reservation failed: %s", error)
                     self.reply(HTTPStatus.INSUFFICIENT_STORAGE, "Preview disk budget exceeded")
                     return
                 self.log_error("Upload authorization failed: %s", error)
@@ -724,6 +745,7 @@ def main():
                 status, message = HTTPStatus.BAD_REQUEST, "Invalid publication metadata"
             except (OSError, sqlite3.Error) as error:
                 if getattr(error, "errno", None) == errno.ENOSPC:
+                    self.log_error("Publication storage reservation failed: %s", error)
                     self.reply(HTTPStatus.INSUFFICIENT_STORAGE, "Preview disk budget exceeded")
                     return
                 self.log_error("Publication failed: %s", error)

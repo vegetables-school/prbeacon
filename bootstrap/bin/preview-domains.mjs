@@ -1,0 +1,193 @@
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { hostname, stat } from './config.mjs'
+
+const domainLimit = 100
+const requestLimit = 100_000
+const hour = 3_600_000
+const day = 24 * hour
+const id = /^[a-f0-9]{32}$/
+const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const queues = new Map()
+
+// One account/zone mutation at a time, including reclamation. HTTPS waits
+// happen outside the queue so one slow certificate cannot block other sites.
+async function serialized(key, fn) {
+  const task = (queues.get(key) || Promise.resolve()).catch(() => {}).then(fn)
+  queues.set(key, task)
+  try { return await task } finally { if (queues.get(key) === task) queues.delete(key) }
+}
+
+export function workerSettings(env = process.env) {
+  const { PRBEACON_WORKER_ACCOUNT_ID: account, PRBEACON_WORKER_SERVICE: service,
+    PRBEACON_WORKER_SECRET: secret } = env
+  if (!account && !service && !secret) return null
+  if (!id.test(account || '') || !label.test(service || '') || !/^[a-f0-9]{64}$/.test(secret || '') ||
+      !env.PRBEACON_PREVIEW_TUNNEL_ID) throw new Error('请检查 Workers 账户、服务名、回源密钥和 Tunnel 配置。')
+  return { account, service }
+}
+
+function ledger(root, fn) {
+  const dir = join(root, '.local')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const db = new DatabaseSync(join(dir, 'worker-domains.sqlite'))
+  try {
+    db.exec(`PRAGMA busy_timeout=2000;
+      CREATE TABLE IF NOT EXISTS bindings (
+        host TEXT PRIMARY KEY, scope TEXT, resource TEXT UNIQUE, owner TEXT, touched INTEGER);
+      CREATE TABLE IF NOT EXISTS usage (scope TEXT PRIMARY KEY, domains INTEGER, requests INTEGER, checked INTEGER, sampled INTEGER);`)
+    return fn(db)
+  } finally { db.close() }
+}
+
+function scope({ account, zone, service }) { return [account, zone, service].join('/') }
+
+export function usageStatus(root, cfg, now = Date.now()) {
+  const row = ledger(root, db => db.prepare('SELECT * FROM usage WHERE scope=?').get(scope(cfg)))
+  const fresh = row && now - row.checked < 2 * hour
+  const domains = fresh ? row.domains : null
+  const requests = row && now - row.sampled < 2 * hour &&
+    Math.floor(row.sampled / day) === Math.floor(now / day) ? row.requests : null
+  return { service: cfg.service, domains, requests, checked: row?.checked, domainLimit, requestLimit,
+    domainWarning: domains >= domainLimit * 0.8, requestWarning: requests >= requestLimit * 0.8 }
+}
+
+async function dailyRequests(api, account, now) {
+  const start = new Date(now).toISOString().slice(0, 10) + 'T00:00:00Z'
+  const result = await api('graphql', {
+    query: `query Usage($account: String!, $start: Time!, $end: Time!) {
+      viewer { accounts(filter: {accountTag: $account}) {
+        workersInvocationsAdaptive(limit: 1, filter: {datetime_geq: $start, datetime_lt: $end}) {
+          sum { requests }
+        }
+      } }
+    }`,
+    variables: { account, start, end: new Date(now).toISOString() },
+  })
+  const rows = result?.viewer?.accounts?.[0]?.workersInvocationsAdaptive
+  const count = rows?.[0]?.sum?.requests
+  return Number.isSafeInteger(count) && count >= 0 ? count : null
+}
+
+// Read only the publisher's catalog. Never give the publisher access to the
+// resource IDs or credentials that authorize removal of an edge binding.
+function eligible(root, row, now) {
+  if (now - row.touched < hour) return false
+  const [repo, key] = row.owner.split('/')
+  // The filesystem pointer is authoritative during an interrupted promotion.
+  if (stat(join(root, 'state/public', repo, key, 'current'))) return false
+  const path = join(root, 'state/public/.preview-catalog/metadata.sqlite')
+  if (!stat(path)?.isFile()) return false
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    const manual = repo === 'manual'
+    const data = manual
+      ? db.prepare('SELECT record,pending FROM manual_sites WHERE slug=?').get(key)
+      : db.prepare("SELECT record FROM preview_records WHERE repository_id=? AND pr=? AND entry=''").get(repo, key)
+    if (data?.pending) return false
+    if (!data) return now - row.touched >= day
+    const record = JSON.parse(data.record)
+    if ((manual ? record.host : record.previewHost) !== row.host) return false
+    return Boolean(record.deletedAt || (record.unpublishedAt &&
+      (record.unpublishedReason || Date.parse(record.expiresAt) <= now)))
+  } finally { db.close() }
+}
+
+export function domainManager(root, cfg, api, { request = fetch, wait = delay, clock = Date.now } = {}) {
+  const { zone, account, service, domain } = cfg
+  if (!id.test(zone) || !id.test(account) || !label.test(service || '')) throw new Error('Workers 域名配置无效。')
+  const key = scope(cfg)
+  const endpoint = `accounts/${account}/workers/domains`
+  const list = async () => {
+    const result = await api(endpoint + '?zone_id=' + zone)
+    if (!Array.isArray(result) || result.some(item => !item.zone_id || !item.hostname)) throw new Error('无法核实域名额度。')
+    return result.filter(item => item.zone_id === zone)
+  }
+  const own = (item, row) => item && row && row.scope === key && item.id === row.resource &&
+    item.hostname === row.host && item.zone_id === zone && item.service === service && item.environment === 'production'
+  const saveCount = count => ledger(root, db => db.prepare(`
+    INSERT INTO usage (scope, domains, checked) VALUES (?,?,?)
+    ON CONFLICT(scope) DO UPDATE SET domains=excluded.domains, checked=excluded.checked
+  `).run(key, count, clock()))
+
+  async function ensureDomain(host, owner) {
+    const [address, group, ...rest] = hostname(host).split('.')
+    if (owner !== 'manual/' + group + '.' + address && !/^[1-9]\d{0,19}\/[1-9]\d{0,9}$/.test(owner)) {
+      throw new Error('无效的域名归属。')
+    }
+    if (rest.join('.') !== domain || !label.test(address) || !label.test(group) ||
+        ['admin', 'upload', 'preview', 'login', 'www', 'api'].includes(group) || address === 'prbeacon-edge-check') {
+      throw new Error('不允许绑定该预览域名。')
+    }
+    await serialized(account, async () => {
+      const row = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(host))
+      const all = await list()
+      saveCount(all.length)
+      const current = all.find(item => item.hostname === host)
+      if (row && (row.owner !== owner || row.scope !== key)) throw new Error('该域名已由其他站点占用。')
+      if (current && !own(current, row)) throw new Error('已有域名不属于本服务，未修改。')
+      if (!current) {
+        if (all.length >= domainLimit) throw new Error('Workers 域名额度已满，无法新建站点。')
+        const dns = await api(`zones/${zone}/dns_records?name=${encodeURIComponent(host)}`)
+        if (!Array.isArray(dns) || dns.length) throw new Error('已有同名 DNS，未覆盖。')
+        const item = await api(endpoint, { zone_id: zone, hostname: host, service, environment: 'production' }, 'PUT')
+        if (!id.test(item?.id ?? '') || !own(item, { resource: item.id, host, scope: key })) throw new Error('无法核实 Workers 绑定。')
+        ledger(root, db => db.prepare(`INSERT INTO bindings VALUES (?,?,?,?,?)
+          ON CONFLICT(host) DO UPDATE SET resource=excluded.resource,touched=excluded.touched`).run(host, key, item.id, owner, clock()))
+        saveCount(all.length + 1)
+      } else {
+        ledger(root, db => db.prepare('UPDATE bindings SET touched=? WHERE host=?').run(clock(), host))
+      }
+    })
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (attempt) await wait(3000)
+      try {
+        const response = await request(`https://${host}/.well-known/prbeacon-edge`, {
+          method: 'HEAD', redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(4000),
+        })
+        if (response.status === 204 && response.headers.has('cf-ray') &&
+            response.headers.get('x-prbeacon-worker') === host) return
+      } catch { /* Allow DNS and TLS to propagate before retrying. */ }
+    }
+    throw new Error('Workers 域名已保留，证书、真实 IP 或 Tunnel 尚未就绪，请稍后重试。')
+  }
+
+  async function refreshUsage() {
+    const sampled = clock()
+    const requests = await dailyRequests(api, account, sampled).catch(() => null)
+    return serialized(account, async () => {
+      const all = await list()
+      ledger(root, db => db.prepare('INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?)')
+        .run(key, all.length, requests, clock(), sampled))
+      return all
+    })
+  }
+
+  async function reconcile() {
+    const all = await refreshUsage()
+    const rows = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE scope=?').all(key))
+    let failed = 0
+    for (const row of rows) {
+      if (!id.test(row.resource) || !own(all.find(item => item.hostname === row.host), row)) continue
+      try {
+        // Yield the queue between deletions. A concurrent publish refreshes
+        // touched and must invalidate the snapshot before any remote delete.
+        await serialized(account, async () => {
+          const current = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(row.host))
+          if (current?.resource !== row.resource || !eligible(root, current, clock())) return
+          const live = await api(endpoint + '/' + row.resource)
+          if (!own(live, current) || !eligible(root, current, clock())) return
+          await api(endpoint + '/' + row.resource, undefined, 'DELETE')
+          ledger(root, db => {
+            db.prepare('DELETE FROM bindings WHERE host=? AND resource=?').run(row.host, row.resource)
+            db.prepare('UPDATE usage SET domains=max(0,domains-1) WHERE scope=?').run(key)
+          })
+        })
+      } catch { failed++ }
+    }
+    if (failed) throw new Error(`${failed} 个 Workers 绑定无法确认或回收，将在下次同步时重试。`)
+  }
+  return { ensureDomain, reconcile, refreshUsage }
+}

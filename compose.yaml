@@ -14,6 +14,7 @@ services:
       PREVIEW_REPOSITORY_ROOT_PATTERN: ${PREVIEW_REPOSITORY_ROOT_PATTERN:-invalid[.]invalid}
       PREVIEW_REPOSITORY_TLS: load /run/repository-tls
       PREVIEW_CADDY_TRUSTED_PROXIES: ${PREVIEW_CADDY_TRUSTED_PROXIES:-}
+      PRBEACON_WORKER_SECRET: ${PRBEACON_WORKER_SECRET:-disabled}
       PREVIEW_CADDY_ADMIN: unix//tmp/prbeacon-caddy.sock
       PREVIEW_TLS_CERT: /run/tls/fullchain.pem
       PREVIEW_TLS_KEY: /run/tls/privkey.pem
@@ -84,6 +85,7 @@ services:
       PREVIEW_BASE_DOMAIN: ${PREVIEW_BASE_DOMAIN:-}
       PREVIEW_UPLOAD_DOMAIN: ${PREVIEW_UPLOAD_DOMAIN:?Set the upload domain}
       PREVIEW_REPOSITORY_ROOT: ${PREVIEW_REPOSITORY_ROOT:-invalid.invalid}
+      PREVIEW_WORKER_DOMAINS: ${PREVIEW_WORKER_DOMAINS:-0}
       PREVIEW_DOMAIN_SOCKET: ${PREVIEW_DOMAIN_SOCKET-/run/domain-provisioning/provision.sock}
       PREVIEW_GITHUB_READ_TOKEN: ${PREVIEW_GITHUB_READ_TOKEN:-}
     command: ['/srv/preview/incoming', '/srv/preview/published', '/run/config/repositories.json', '--bind', '0.0.0.0']

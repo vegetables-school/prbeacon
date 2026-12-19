@@ -180,10 +180,11 @@ node /path/to/new-version/bootstrap/bin/prbeacon.mjs stage-repositories \
 
 如需从终端签发证书，先安装 Certbot 和所需的 DNS 插件，或使用后台配置腾讯云 DNSPod。
 
-### Cloudflare repository preview domains
+### Cloudflare preview domains
 
-After the upload endpoint and its certificate are active, open **Settings → Cloudflare
-repository preview domains**. Paste a Cloudflare API Token scoped to **Zone DNS Edit**
+See [shared Workers domains](../README.md#共用-workers-预览域名可选) for exact per-site bindings with a dedicated Tunnel origin. The following instructions cover the existing wildcard setup.
+
+After the upload endpoint and its certificate are active, open **Settings → Cloudflare preview domains**. Paste a Cloudflare API Token scoped to **Zone DNS Edit**
 for the preview zone. The zone must match the configured preview root. The Zone ID can
 be detected automatically or copied from the Cloudflare zone overview. The host can
 reuse a pre-existing Certbot credentials file by setting
@@ -200,8 +201,8 @@ additionally returns the new address, for example
 certificate if you still use those links.
 
 For a Cloudflare Tunnel, set `PRBEACON_PREVIEW_TUNNEL_ID` to the tunnel UUID in the
-admin service environment. Enable Advanced Certificate Manager separately and give the
-zone token **SSL and Certificates Write** in addition to DNS Edit. Route the upload,
+admin service environment. Use an existing wildcard edge certificate and give the
+zone token certificate read access in addition to DNS Edit. Route the upload,
 repository and legacy preview hostnames through the tunnel to local Caddy. Keep the
 original HTTP Host header. For HTTPS to Caddy, set `originServerName` to the upload
 hostname covered by Caddy's existing certificate, with certificate verification enabled.

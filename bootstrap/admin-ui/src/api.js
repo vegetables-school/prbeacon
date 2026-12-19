@@ -1,5 +1,5 @@
-export async function api(path, fields) {
-  const options = fields === undefined ? {} : { method: 'POST', body: new URLSearchParams(fields) }
+export async function api(path, fields, requestOptions) {
+  const options = requestOptions ?? (fields === undefined ? {} : { method: 'POST', body: new URLSearchParams(fields) })
   const response = await fetch(path, { ...options, redirect: 'manual' })
   if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
     throw new Error('后台请求被重定向。请重新打开管理后台并完成登录。')

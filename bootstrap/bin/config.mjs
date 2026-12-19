@@ -143,7 +143,7 @@ export function writePanelConfig(directory, env, repositories) {
     throw new Error('现有 .env 包含面板无法保留的自定义值')
   }
   replaceFile(join(directory, '.env'), values.map(([key, value]) => `${key}='${value}'\n`).join(''), 0o600)
-  if (repositories.length) replaceFile(join(directory, 'repositories.json'), JSON.stringify(repositories, null, 2) + '\n', 0o644)
+  replaceFile(join(directory, 'repositories.json'), JSON.stringify(repositories, null, 2) + '\n', 0o644)
 }
 
 export function installCertificate(directory, env, chain, key) {

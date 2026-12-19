@@ -59,6 +59,33 @@ https:// {
 	}
 	log_skip @skipVisit
 
+	# Only a same-zone Worker with the shared secret may supply the public host.
+	@worker {
+		host prbeacon-origin.{$PREVIEW_REPOSITORY_ROOT:invalid.invalid}
+		header X-Prbeacon-Key {$PRBEACON_WORKER_SECRET:disabled}
+		not header X-Prbeacon-Key disabled
+		header_regexp workerHost X-Prbeacon-Host ^[a-z0-9][a-z0-9-]{0,62}[.][a-z0-9][a-z0-9-]{0,62}[.]{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$
+		method GET HEAD
+	}
+	handle @worker {
+		route {
+			request_header -X-Prbeacon-Key
+			request_header Host {re.workerHost.0}
+			@workerProbe {
+				method HEAD
+				path /.well-known/prbeacon-edge
+			}
+			handle @workerProbe {
+				header X-Prbeacon-Edge preview
+				header X-Prbeacon-Host {http.request.host}
+				header X-Prbeacon-Client-IP {client_ip}
+				respond 204
+			}
+			handle {
+				import serve_preview {$PREVIEW_RELEASE_ROOT}/.hosts/{http.request.host}/current
+			}
+		}
+	}
 	@repository_preview {
 		not host *.{$PREVIEW_BASE_DOMAIN}
 		vars_regexp {host} ^[a-z0-9][a-z0-9-]{0,62}[.][a-z0-9][a-z0-9-]{0,62}[.]{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$

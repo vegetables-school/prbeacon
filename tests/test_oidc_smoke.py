@@ -89,7 +89,7 @@ class PreviewIsolation(unittest.TestCase):
         subprocess.run(
             ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
              "-subj", "/CN=Repository preview", "-addext",
-             "subjectAltName=DNS:*.example-org-cherry-markdown.site.test,DNS:*.example-org-tdesign.site.test",
+             "subjectAltName=DNS:*.example-org-cherry-markdown.site.test,DNS:*.example-org-tdesign.site.test,DNS:*.manual.site.test,DNS:prbeacon-origin.site.test",
              "-keyout", str(extra_key), "-out", str(extra_cert)],
             check=True, capture_output=True,
         )
@@ -390,6 +390,50 @@ class PreviewIsolation(unittest.TestCase):
                 self.assertEqual(self.request(method, path)[0], 200)
                 self.assertTrue(ready.acquire(timeout=1))
 
+    def test_empty_repository_allowlist_starts_without_allowing_any_oidc_publication(self):
+        (self.temp / "repositories.json").write_text("[]")
+        self.stop(self.publisher)
+        self.publisher = self.start_publisher()
+        publication, body = self.publication()
+        grant = self.grant("cherry", "PUT", publication)
+        self.assertEqual(self.put("101", publication, grant, body), 403)
+        from preview.manual import deploy
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("index.html", "Manual-only server")
+        site = deploy(self.incoming, self.published, "manual.standalone", "admin@example.test",
+                      io.BytesIO(archive.getvalue()), "", create=True, domain="site.test")
+        self.assertEqual(site["source"], "admin-manual")
+        self.assertEqual(self.request("HEAD", "/", hostname="standalone.manual.site.test", body=b"")[0], 200)
+
+    def test_manual_site_uses_real_https_page_limits_and_cannot_bypass_public_oidc(self):
+        from preview.manual import deploy, manage
+        body = io.BytesIO()
+        with zipfile.ZipFile(body, "w") as archive:
+            archive.writestr("index.html", "<h1>Administrator site</h1>")
+            archive.writestr("asset.js", "console.log('manual')")
+        site = deploy(self.incoming, self.published, "manual.demo", "admin@example.test", io.BytesIO(body.getvalue()),
+                      "", create=True, domain="site.test")
+        host = "demo.manual.site.test"
+        self.rate_policy.write_text(json.dumps({"previewPerIpDay": 1}))
+        self.assertEqual(self.request("GET", "/", hostname=host)[0], 200)
+        headers = {}
+        self.assertEqual(self.request("GET", "/", hostname=host, response_headers=headers)[0], 429)
+        self.assertGreater(int(headers["retry-after"]), 0)
+        self.assertEqual(self.request("GET", "/asset.js", hostname=host)[0], 200)
+        self.assertEqual(self.request("HEAD", "/", hostname=host, body=b"")[0], 200)
+        self.assertEqual(self.request("POST", "/api/manual-sites/deploy", body=body.getvalue())[0], 404)
+        self.assertEqual(self.request("POST", "/publish/manual", body=b"{}")[0], 404)
+        self.assertEqual(self.request("PUT", "/incoming/manual/demo/file.zip", body=body.getvalue())[0], 404)
+        self.action("cherry")
+        self.assertEqual(self.request("GET", "/", hostname=self.preview_host("cherry"))[0], 200)
+        manage(self.incoming, self.published, "manual.demo", "unpublish", site["release"], "admin@example.test")
+        self.assertEqual(self.request("HEAD", "/", hostname=host, body=b"")[0], 404)
+        manage(self.incoming, self.published, "manual.demo", "reopen", site["release"], "admin@example.test")
+        self.assertEqual(self.request("HEAD", "/", hostname=host, body=b"")[0], 200)
+        manage(self.incoming, self.published, "manual.demo", "delete", site["release"], "admin@example.test")
+        self.assertEqual(self.request("HEAD", "/", hostname=host, body=b"")[0], 404)
+
     def test_preview_quota_rejects_html_without_limiting_ci_or_assets(self):
         self.rate_policy.write_text(json.dumps({"previewPerIpDay": 1, "uploadsPerOwnerDay": 2}))
         self.action("cherry")
@@ -421,6 +465,33 @@ class PreviewIsolation(unittest.TestCase):
         self.assertEqual(get("/")[0], 200)
         self.assertEqual(get("/")[0], 429)
         self.assertIn(self.put("101", publication, grant, body), (200, 201))
+
+    def test_worker_origin_checks_secret_and_preserves_preview_ip_bucket(self):
+        from preview.manual import deploy
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as archive:
+            archive.writestr('index.html', 'worker origin')
+        deploy(self.incoming, self.published, 'manual.demo', 'admin@example.test', io.BytesIO(data.getvalue()),
+               '', create=True, domain='site.test')
+        self.rate_policy.write_text(json.dumps({"previewPerIpDay": 1}))
+        self.stop(self.caddy)
+        secret = "a" * 64
+        self.start_caddy({**self.caddy_env, "PRBEACON_WORKER_SECRET": secret,
+                          "PREVIEW_CADDY_TRUSTED_PROXIES": "trusted_proxies static 127.0.0.1/32"})
+        origin = "prbeacon-origin.site.test"
+        headers = {"X-Prbeacon-Host": "demo.manual.site.test", "CF-Connecting-IP": "192.0.2.1"}
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers)[0], 404)
+        headers["X-Prbeacon-Key"] = secret
+        result = {}
+        self.assertEqual(self.request("HEAD", "/.well-known/prbeacon-edge", hostname=origin,
+                                      extra=headers, response_headers=result, body=b"")[0], 204)
+        self.assertEqual(result["x-prbeacon-host"], "demo.manual.site.test")
+        self.assertEqual(result["x-prbeacon-client-ip"], "192.0.2.1")
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers), (200, "worker origin"))
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers)[0], 429)
+        headers["CF-Connecting-IP"] = "192.0.2.2"
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers)[0], 200)
+        self.assertEqual(self.request("POST", "/publish/101", hostname=origin, extra=headers)[0], 404)
 
     def test_trusted_proxy_separates_viewers_for_the_preview_quota(self):
         self.rate_policy.write_text(json.dumps({"previewPerIpDay": 3}))

@@ -10,6 +10,7 @@ import {
 import { copyRenewalConfig, hasVerifiedDraftDns, prepareDraftCertificate, renewCertificate, verifyDraftDns } from './renewal.mjs'
 import { assertRootlessDocker, prepareState, rootlessEnabled, run } from './runtime.mjs'
 import { readRepositories } from './repositories.mjs'
+import { workerSettings } from './preview-domains.mjs'
 import { trustedProxyDirective } from './proxy-trust.mjs'
 import { verifyOriginCertificate } from './tls-health.mjs'
 import { activeVersion, codeDirectory, imageName } from './releases.mjs'
@@ -31,7 +32,7 @@ export function activeConfig(root) {
   return join(revisions(root), name)
 }
 
-export function serviceCommand(root, config, args, version = activeVersion(root)?.current) {
+export function serviceInvocation(root, config, args, version = activeVersion(root)?.current) {
   const keyOwner = stat(join(config, 'tls', 'privkey.pem'))
   const code = codeDirectory(root, version)
   const tunnel = process.env.PRBEACON_PREVIEW_TUNNEL_ID
@@ -50,6 +51,7 @@ export function serviceCommand(root, config, args, version = activeVersion(root)
       PREVIEW_HTTPS_PUBLISH: publish || '127.0.0.1:8443:8443', PREVIEW_UID: '0', PREVIEW_GID: '0',
       ...(tunnel ? {} : { PREVIEW_DOMAIN_SOCKET: '' }),
     } : tunnel ? { PREVIEW_HTTPS_PUBLISH: publish || '127.0.0.1:443:8443' } : {}),
+    PREVIEW_WORKER_DOMAINS: workerSettings() ? '1' : '0',
     PREVIEW_CONFIG_DIR: config,
     PREVIEW_CADDY_TRUSTED_PROXIES: trustedProxies,
     PREVIEW_REPOSITORY_ROOT_PATTERN: readEnv(config).PREVIEW_BASE_DOMAIN?.replace(/^preview\./, '').replaceAll('.', '[.]') || 'invalid[.]invalid',
@@ -61,7 +63,12 @@ export function serviceCommand(root, config, args, version = activeVersion(root)
   }
   const definition = code === root ? ['-f', 'compose.yaml']
     : ['--project-directory', root, '-f', join(code, 'compose.yaml'), '-f', join(code, 'compose.release.yaml')]
-  return run('docker', ['compose', '--env-file', join(config, '.env'), ...definition, ...args], root, true, env)
+  return { command: 'docker', args: ['compose', '--env-file', join(config, '.env'), ...definition, ...args], cwd: root, env }
+}
+
+export function serviceCommand(root, config, args, version = activeVersion(root)?.current) {
+  const invocation = serviceInvocation(root, config, args, version)
+  return run(invocation.command, invocation.args, invocation.cwd, true, invocation.env)
 }
 
 function checkedConfig(root, config, version) {
@@ -69,9 +76,10 @@ function checkedConfig(root, config, version) {
   if (!files.every((file) => hasConfig(config, file))) throw new Error('请先保存配置和证书')
   const compose = JSON.parse(serviceCommand(root, config, ['config', '--format', 'json'], version))
   const legacy = compose.services?.publisher?.volumes?.some(({ target }) => target === '/run/config/owners.json')
-  if (legacy ? !hasConfig(config, 'owners.json') : !readRepositories(config).length) {
+  if (legacy ? !hasConfig(config, 'owners.json') : !hasConfig(config, 'repositories.json')) {
     throw new Error('请先登记允许发布的 GitHub 仓库 owner/repo。')
   }
+  if (!legacy) readRepositories(config) // An explicit empty list disables every OIDC repository.
   prepareCertificate(config, certificateNames(config, readEnv(config)), undefined, run)
   if (rootlessEnabled()) {
     if (compose.services?.publisher?.user !== '0:0' || compose.services?.caddy?.user !== '0:0' ||
