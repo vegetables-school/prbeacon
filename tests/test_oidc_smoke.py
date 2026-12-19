@@ -492,6 +492,13 @@ class PreviewIsolation(unittest.TestCase):
         headers["CF-Connecting-IP"] = "192.0.2.2"
         self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers)[0], 200)
         self.assertEqual(self.request("POST", "/publish/101", hostname=origin, extra=headers)[0], 404)
+        from unittest.mock import patch
+        with patch("preview.manual.ensure_manual_domain", return_value=True):
+            deploy(self.incoming, self.published, "tdesign-playground", "admin@example.test",
+                   io.BytesIO(data.getvalue()), "", create=True, domain="site.test", ticket="test")
+        headers["X-Prbeacon-Host"] = "tdesign-playground.site.test"
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers), (200, "worker origin"))
+        self.assertEqual(self.request("GET", "/", hostname=origin, extra=headers)[0], 429)
 
     def test_trusted_proxy_separates_viewers_for_the_preview_quota(self):
         self.rate_policy.write_text(json.dumps({"previewPerIpDay": 3}))
@@ -689,6 +696,53 @@ class PreviewIsolation(unittest.TestCase):
         self.assertEqual(json.loads(result)["url"], f"https://{self.preview_host('cherry', alias)}:{self.port}")
         self.assertEqual(self.request("GET", "/", hostname=self.preview_host("cherry", alias)),
                          (200, "<h1>Authorized artifact</h1>"))
+
+    def test_deferred_deployment_resumes_after_publisher_restart(self):
+        from preview import jobs
+        probe = threading.Event()
+
+        class Provisioner(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.send_response(202)
+                self.end_headers()
+                self.wfile.write(b"example-org-cherry-markdown.site.test")
+
+            def do_HEAD(self):
+                if self.path == "/ready" and self.headers.get("X-Prbeacon-Owner") == "101/1":
+                    probe.set()
+                self.send_response(204)
+                self.end_headers()
+
+        server = self.stack.enter_context(UnixStreamServer(str(self.provision_socket), Provisioner))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.stack.callback(server.shutdown)
+        self.provision_socket.with_name("enabled").write_text("site.test")
+        publication, body = self.publication()
+        self.assertIn(self.put("101", publication, self.grant("cherry", "PUT", publication), body), (200, 201))
+        status, result = self.request("POST", "/publish/101", self.grant("cherry", "POST", publication),
+                                      body=json.dumps(asdict(self.provenance(publication))).encode())
+        self.assertEqual(status, 202, result)
+        job = json.loads(result)["job"]
+        def poll(key):
+            return self.request("GET", "/deployment-status", extra={"X-Prbeacon-Job": key})
+        self.assertEqual(poll("0" * 32)[0], 404)
+        self.assertEqual(json.loads(poll(job)[1])["phase"], "waiting")
+        self.assertFalse((self.published / "101/1/current").exists())
+        self.stop(self.publisher)
+        with jobs.database(self.published) as db:
+            db.execute("UPDATE deployment_jobs SET due=0")
+        self.publisher = self.start_publisher()
+        self.assertTrue(probe.wait(6))
+        for _ in range(40):
+            state = json.loads(poll(job)[1])
+            if state["phase"] == "ready":
+                break
+            time.sleep(0.1)
+        self.assertEqual(state, {"message": "Deployment status", "phase": "ready", "url": "https://pr-1.example-org-cherry-markdown.site.test"})
+        self.assertEqual(self.request("GET", "/", hostname=urlsplit(state["url"]).hostname)[0], 200)
 
     def test_repository_domain_keeps_the_original_link_and_isolates_repositories(self):
         self.action("cherry", alias="docs")

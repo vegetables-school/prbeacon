@@ -63,6 +63,26 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(publish.PublicationError):
                 self.promote(self.package("12-1"))
 
+    @patch.object(publish, "verify_head", return_value={})
+    def test_waiting_pr_rechecks_eligibility_and_attempt_order(self, _):
+        from preview import jobs
+        root = self.releases.parent
+        host = "pr-42.demo.example.test"
+        with patch.object(publish, "provision_host", side_effect=publish.WaitingForCertificate(host)):
+            job = self.promote(self.package("20-1"))["job"]
+            with self.assertRaises(publish.PublicationError):
+                self.promote(self.package("19-1"))
+        repos = self.root / "repos.json"
+        repos.write_text("[]")
+        with jobs.database(root) as db:
+            due = db.execute("SELECT due FROM deployment_jobs").fetchone()[0]
+        with patch.object(publish, "verify_reopen", side_effect=ValueError("已撤销")) as check:
+            jobs.process(self.incoming.parent, root, lambda *_: True,
+                         lambda path, record: publish.resume(path, record, repos), due)
+            check.assert_called_once_with("101", "42", self.sha, {})
+        self.assertEqual(jobs.status(root, job)["phase"], "failed")
+        self.assertFalse((self.releases / "42/current").exists())
+
     def test_preview_alias_hostname_constraints(self):
         payload = self.package("10-1")
         for alias in ("a", "dark--mode", "a" * 16):

@@ -117,7 +117,7 @@ def preview_page(releases, root, uri):
         directory = Path(root).resolve(strict=True)
         repository, pr, release = directory.relative_to(releases).parts
         label = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"
-        manual = (repository == "manual" and re.fullmatch(rf"{label}[.]{label}", pr)
+        manual = (repository == "manual" and re.fullmatch(rf"{label}(?:[.]{label})?", pr)
                   and re.fullmatch(r"[a-f0-9]{32}-[a-f0-9]{64}", release))
         if not (manual or (re.fullmatch(REPOSITORY_ID, repository) and re.fullmatch(PR, pr)
                            and release_pattern.fullmatch(release))):

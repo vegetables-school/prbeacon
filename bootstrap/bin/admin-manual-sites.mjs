@@ -1,3 +1,6 @@
+import { lstatSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -8,21 +11,37 @@ import { hostname } from './config.mjs'
 
 export const maxManualUpload = 100 * 1024 * 1024
 const label = '[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?'
-const slugPattern = new RegExp(`^${label}[.]${label}$`)
+const slugPattern = new RegExp(`^${label}(?:[.]${label})?$`)
 const versionPattern = /^[a-f0-9]{32}-[a-f0-9]{64}$/
 
+export function deploymentJobs(directory) {
+  const file = join(directory, 'state/public/.preview-catalog/metadata.sqlite')
+  const entry = lstatSync(file, { throwIfNoEntry: false })
+  if (!entry) return []
+  if (!entry.isFile()) throw new Error('部署数据库路径无效。')
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 1500 })
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='deployment_jobs'").get()) return []
+    return db.prepare(`SELECT target,host,job,phase,message,created FROM deployment_jobs
+      WHERE phase!='ready' ORDER BY created DESC`).all()
+  } finally { db.close() }
+}
+
 export function manualArguments(operation, fields = {}) {
-  if (!['list', 'deleted', 'deploy', 'unpublish', 'reopen', 'delete'].includes(operation)) throw new RangeError('无效的站点操作。')
+  if (!['retry', 'list', 'deleted', 'deploy', 'unpublish', 'reopen', 'delete'].includes(operation)) throw new RangeError('无效的站点操作。')
   const args = ['exec', '-T', 'publisher', 'python3', '-m', 'preview.manual', '/srv/preview/incoming', '/srv/preview/published', operation]
   if (['list', 'deleted'].includes(operation)) return args
+  if (operation === 'retry') {
+    if (!/^[a-f0-9]{32}$/.test(fields.slug ?? '')) throw new RangeError('无效的部署任务。')
+    return [...args, '--slug', fields.slug]
+  }
   if (!slugPattern.test(fields.slug ?? '') || (!versionPattern.test(fields.expected ?? '') && fields.expected !== '')) throw new RangeError('二级域名、地址标识或部署版本无效。')
   if (typeof fields.actor !== 'string' || !fields.actor || fields.actor.length > 254 || /[\x00-\x1f]/.test(fields.actor)) throw new RangeError('管理员身份无效。')
   args.push('--slug', fields.slug, '--expected', fields.expected, '--actor', fields.actor)
   if (operation === 'deploy') {
     try {
       hostname(fields.domain)
-      const [group, address] = fields.slug.split('.')
-      hostname(`${address}.${group}.${fields.domain}`)
+      hostname([...fields.slug.split('.').reverse(), fields.domain].join('.'))
     } catch { throw new RangeError('请选择有效的二级域名和地址标识。') }
     if (!Number.isSafeInteger(fields.length) || fields.length < 1 || fields.length > maxManualUpload) throw new RangeError('ZIP 最大为 100 MiB。')
     args.push('--domain', fields.domain, '--length', String(fields.length))
@@ -36,7 +55,9 @@ export async function manualSiteCommand(directory, operation, fields = {}, input
   if (!config) throw new RangeError('请先配置通配 DNS、证书并启动预览服务。')
   if (operation === 'deploy') {
     const groups = listManualDomains(directory)
-    if (!groups.domains.some(({ label }) => fields.slug?.split('.')[0] === label)) throw new RangeError('请先选择已创建的二级域名。')
+    if (typeof fields.slug === 'string' && !fields.slug.includes('.')) {
+      if (groups.mode !== 'workers') throw new RangeError('单层地址需要启用 Workers。')
+    } else if (!groups.domains.some(({ label }) => fields.slug?.split('.')[0] === label)) throw new RangeError('请先选择已创建的二级域名。')
     fields = { ...fields, domain: groups.rootDomain }
   }
   const args = manualArguments(operation, fields)

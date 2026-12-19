@@ -8,9 +8,9 @@ export default {
     const url = new URL(request.url)
     const host = url.hostname
     const [address, group, ...root] = host.split('.')
-    if (url.protocol !== 'https:' || !label.test(address) || !label.test(group || '') ||
-        ['admin', 'login', 'preview', 'upload', 'api', 'www'].includes(group) ||
-        root.join('.') !== env.ROOT_DOMAIN) return new Response(null, { status: 404 })
+    const direct = host === address + '.' + env.ROOT_DOMAIN
+    if (url.protocol !== 'https:' || !label.test(address) || (!direct && (!label.test(group || '') || root.join('.') !== env.ROOT_DOMAIN)) ||
+        ['admin', 'login', 'preview', 'upload', 'api', 'www', 'prbeacon-origin'].includes(direct ? address : group)) return new Response(null, { status: 404 })
     if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
     const ip = request.headers.get('CF-Connecting-IP')
     if (!ip || !/^[a-f0-9]{64}$/.test(env.ORIGIN_SECRET || '')) return new Response(null, { status: 503 })

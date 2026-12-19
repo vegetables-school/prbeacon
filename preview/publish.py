@@ -25,6 +25,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from preview import jobs
 from preview.catalog import (
     finish_publication, get_preview, get_unverified_since, pending_publications, set_unverified_since, stage_publication,
 )
@@ -303,6 +304,10 @@ class DomainConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
+class WaitingForCertificate(Exception):
+    pass
+
+
 def provision_host(repository_id, repository_name, pr, address):
     path = os.environ.get("PREVIEW_DOMAIN_SOCKET")
     root = os.environ.get("PREVIEW_REPOSITORY_ROOT")
@@ -322,7 +327,7 @@ def provision_host(repository_id, repository_name, pr, address):
         response = conn.getresponse()
         name = response.read(256).decode("ascii")
         namespace, dot, domain = name.partition(".")
-        if response.status != 200 or not dot or not HOST_LABEL.fullmatch(namespace) or domain != root:
+        if response.status not in (200, 202) or not dot or not HOST_LABEL.fullmatch(namespace) or domain != root:
             raise OSError("Repository domain has not been provisioned")
     except (OSError, http.client.HTTPException, UnicodeError) as error:
         raise PublicationError(HTTPStatus.SERVICE_UNAVAILABLE,
@@ -330,6 +335,8 @@ def provision_host(repository_id, repository_name, pr, address):
     finally:
         conn.close()
 
+    if response.status == 202:
+        raise WaitingForCertificate(f"{address}.{name}")
     return f"{address}.{name}"
 
 
@@ -338,10 +345,14 @@ def repository_hostname(pr_root, repository, publication):
     host = provision_host(repository.repository_id, repository.name, publication.pr, alias or f"pr-{publication.pr}")
     if not host:
         return None
+    return reserve_host(pr_root, host)
+
+
+def reserve_host(pr_root, host):
     hosts = pr_root.parent.parent / ".hosts"
     hosts.mkdir(exist_ok=True)
     route = hosts / host
-    target = f"../{repository.repository_id}/{publication.pr}"
+    target = f"../{pr_root.parent.name}/{pr_root.name}"
     try:
         route.symlink_to(target, target_is_directory=True)
     except FileExistsError:
@@ -349,6 +360,26 @@ def repository_hostname(pr_root, repository, publication):
             raise PublicationError(HTTPStatus.CONFLICT, "Repository preview hostname is already in use")
     write_record(pr_root, {"host": host}, REPOSITORY_HOST_BINDING)
     return host
+
+
+def check_pending_attempt(path, sha, upload):
+    with jobs.database(path.parent.parent) as db:
+        row = db.execute("SELECT record FROM deployment_jobs WHERE target=? AND phase!='ready'",
+                         (f"{path.parent.name}/{path.name}",)).fetchone()
+    if row:
+        pending = json.loads(row[0])["release"].split("-")
+        if pending[0] == sha and tuple(map(int, upload.split("-"))) < tuple(map(int, pending[1:3])):
+            raise PublicationError(HTTPStatus.CONFLICT, "A newer deployment is already pending")
+
+
+def existing_address(path, repository, publication, hostname):
+    try:
+        host = repository_hostname(path, repository, publication)
+    except WaitingForCertificate as pending:
+        host = reserve_host(path, str(pending))
+        return jobs.enqueue(path, host, {"release": jobs.pointer(path)})
+    jobs.cancel(path)
+    return host or hostname
 
 
 def publish(incoming, releases, repository, publication, *, base_domain=None):
@@ -362,13 +393,14 @@ def publish(incoming, releases, repository, publication, *, base_domain=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         finish_publication(pr_root)
         verify_head(repository, pr, sha)
+        check_pending_attempt(pr_root, sha, upload)
         hostname = bound_hostname(pr_root, repository, publication)
         current_pointer = pr_root / "current"
         if current_pointer.is_symlink():
             current_name = os.readlink(current_pointer)
             if current_name == release_name:
                 archive.unlink(missing_ok=True)
-                return repository_hostname(pr_root, repository, publication) or hostname
+                return existing_address(pr_root, repository, publication, hostname)
             if current_name.startswith(f"{sha}-"):
                 previous = tuple(map(int, current_name.split("-")[1:3]))
                 if tuple(map(int, upload.split("-"))) <= previous:
@@ -391,7 +423,7 @@ def publish(incoming, releases, repository, publication, *, base_domain=None):
             if current_pointer.is_symlink() and current_name.endswith(f"-{digest}") and current_name.startswith(f"{sha}-"):
                 verify_head(repository, pr, sha)
                 archive.unlink(missing_ok=True)
-                return repository_hostname(pr_root, repository, publication) or hostname
+                return existing_address(pr_root, repository, publication, hostname)
             site = pending / "site"
             site.mkdir()
             try:
@@ -409,28 +441,84 @@ def publish(incoming, releases, repository, publication, *, base_domain=None):
                 remember_preview_host(pr_root, previous_record, base_domain)
                 key = hashlib.sha256(f"{previous_record['release']}:{previous_record['deletedAt']}".encode()).hexdigest()
                 deletion = (key, previous_record)
-            full_host = repository_hostname(pr_root, repository, publication)
-            if full_host:
+            waiting = False
+            try:
+                full_host = repository_hostname(pr_root, repository, publication)
+            except WaitingForCertificate as pending_host:
+                full_host = reserve_host(pr_root, str(pending_host))
+                waiting = True
+            if full_host and not waiting:
                 pull_request = verify_head(repository, pr, sha)
             if hostname is None:
                 hostname = bind_hostname(pr_root, repository, publication)
             release = pr_root / release_name
             if not release.exists():
                 site.rename(release)
-            next_pointer = pending / "current"
-            next_pointer.symlink_to(release.name)
             preview_host = full_host or (f"{hostname}.{base_domain}" if base_domain else None)
             author = (pull_request.get("user") or {}).get("login") if isinstance(pull_request, dict) else None
-            stage_publication(pr_root, {
+            record = {
                 "release": release_name, "repository": repository.name,
                 "actor": repository.actor, "author": author,
-                "runId": upload.split("-")[0], "sha": sha, "deployedAt": utc_string(time.time()),
-                "previewHost": preview_host,
-            }, deletion)
-            os.replace(next_pointer, current_pointer)
-            finish_publication(pr_root)
+                "runId": upload.split("-")[0], "sha": sha, "previewHost": preview_host,
+            }
+            if waiting:
+                result = jobs.enqueue(pr_root, full_host, {**record, "_deletion": deletion})
+            else:
+                promote_pr(pr_root, record, deletion)
+                jobs.cancel(pr_root)
+                result = full_host or hostname
             archive.unlink(missing_ok=True)
-            return full_host or hostname
+            return result
+
+
+def promote_pr(path, record, deletion):
+    stage_publication(path, {**record, "deployedAt": utc_string(time.time())}, deletion)
+    jobs.activate(path, record["release"])
+    finish_publication(path)
+
+
+def edge_ready(host, owner):
+    socket_path = os.environ.get("PREVIEW_DOMAIN_SOCKET")
+    if not socket_path:
+        return False
+    conn = DomainConnection(socket_path)
+    conn.timeout = 7
+    try:
+        conn.request("HEAD", "/ready", headers={"X-Prbeacon-Host": host, "X-Prbeacon-Owner": owner})
+        return conn.getresponse().status == 204
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def resume(path, record, repositories):
+    if path.parent.name == "manual":
+        from preview.manual import promote
+        return promote(path, record)
+    try:
+        name = verify_reopen(path.parent.name, path.name, record["sha"], load_repositories(repositories))
+    except PublicationError as error:
+        raise OSError("GitHub verification unavailable") from error
+    if name.casefold() != record["repository"].casefold():
+        raise ValueError("仓库名称已变更。")
+    deletion = record.pop("_deletion")
+    promote_pr(path, record, deletion)
+
+
+def scheduled_publications(args, maintenance):
+    def promote(path, record):
+        if maintenance.exists():
+            raise OSError("Maintenance")
+        resume(path, record, args.repositories)
+
+    while True:
+        try:
+            if not maintenance.exists():
+                jobs.process(args.incoming, args.releases, edge_ready, promote)
+        except (sqlite3.Error, OSError, ValueError) as error:
+            print(f"Deployment check failed: {error}", file=sys.stderr)
+        time.sleep(5)
 
 
 def repository_cleanup_status(repository_id, allowed_repositories, lookup):
@@ -608,7 +696,11 @@ def main():
                 host = read_record(directory, REPOSITORY_HOST_BINDING).get("host")
                 if host and os.environ.get("PREVIEW_WORKER_DOMAINS") == "1":
                     address = read_record(directory, HOST_BINDING).get("alias") or f"pr-{pr}"
-                    if provision_host(repo, name, pr, address) != host:
+                    try:
+                        restored = provision_host(repo, name, pr, address)
+                    except WaitingForCertificate:
+                        raise ValueError("域名证书尚未就绪，请稍后再开启。")
+                    if restored != host:
                         raise ValueError("原预览域名无法恢复。")
                 return name
 
@@ -641,6 +733,14 @@ def main():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/deployment-status":
+                job = self.headers.get("X-Prbeacon-Job", "")
+                result = jobs.status(args.releases, job) if re.fullmatch("[a-f0-9]{32}", job) else None
+                if result:
+                    self.reply(200, "Deployment status", **result)
+                else:
+                    self.reply(404, "Unknown or superseded deployment")
+                return
             if self.path == "/healthz":
                 self.reply(HTTPStatus.OK, "Ready")
                 return
@@ -736,6 +836,9 @@ def main():
                     else:
                         label = publish(incoming, releases, repository, publication, base_domain=base_domain)
                     (incoming / ".authorizations" / publication.upload / "done").touch()
+                if isinstance(label, dict):
+                    self.reply(202, "Waiting for HTTPS. Publication will continue automatically.", retry_after=30, **label)
+                    return
                 result["url"] = "https://" + (label if "." in label else f"{label}.{base_domain}")
             except (PublicationError, AuthorizationError) as error:
                 status, message = error.status, str(error)
@@ -761,6 +864,8 @@ def main():
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if self.path == "/deployment-status":
+                self.send_header("Cache-Control", "private, no-store")
             if retry_after is not None:
                 self.send_header("Retry-After", str(retry_after))
                 self.send_header("Cache-Control", "no-store")
@@ -769,6 +874,7 @@ def main():
 
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     threading.Thread(target=scheduled_cleanup, args=(args.incoming, args.releases, args.repositories, maintenance), daemon=True).start()
+    threading.Thread(target=scheduled_publications, args=(args, maintenance), daemon=True).start()
     server.serve_forever()
 
 

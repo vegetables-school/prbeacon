@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import asdict
@@ -146,7 +147,32 @@ def main():
         manifest = json.dumps({key: value for key, value in asdict(publication).items() if value is not None}).encode()
         result = upload(endpoint, "POST", repository_id, publication, f"/publish/{repository_id}",
                         manifest, len(manifest), "application/json")
-    url = json.loads(result)["url"]
+    state = json.loads(result)
+    if state.get("phase") == "waiting":
+        job = state.get("job", "")
+        if not re.fullmatch("[a-f0-9]{32}", job):
+            raise ValueError("Invalid deployment ID")
+        for attempt in range(62):
+            print("Waiting for HTTPS verification. Publication will continue automatically.", flush=True)
+            time.sleep(30)
+            conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=10)
+            try:
+                conn.request("GET", "/deployment-status", headers={"X-Prbeacon-Job": job})
+                response = conn.getresponse()
+                if response.status >= 500:
+                    continue
+                if response.status != 200:
+                    raise ValueError("Unknown or superseded deployment")
+                state = json.loads(response.read(2048))
+            except (OSError, http.client.HTTPException):
+                continue
+            finally:
+                conn.close()
+            if state.get("phase") != "waiting":
+                break
+        if state.get("phase") != "ready":
+            raise ValueError("Preview not ready. Check deployment in PRBeacon and retry without uploading.")
+    url = state["url"]
     if not isinstance(url, str) or not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/?", url):
         raise ValueError("Publisher returned an invalid preview URL")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

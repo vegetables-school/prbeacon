@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from preview import manual, storage
+from preview import jobs, manual, storage
 from preview.catalog import connect
 from preview.rate_limits import preview_page, RateLimits, QuotaExceeded
 
@@ -39,6 +39,47 @@ class ManualSitesTests(unittest.TestCase):
         payload = archive() if payload is None else payload
         return manual.deploy(self.incoming, self.published, slug, 'admin@example.test', io.BytesIO(payload),
                              expected, create=create, domain='preview.example.test', expected_bytes=len(payload))
+
+    def waiting(self, slug, text, expected=""):
+        data = archive({"index.html": text})
+        with patch.object(manual, "ensure_manual_domain", return_value=False):
+            return manual.deploy(self.incoming, self.published, slug, "admin@example.test", io.BytesIO(data),
+                                 expected, create=not expected, domain="example.test", ticket="a" * 36)
+
+    def test_single_label_wait_retry_and_update(self):
+        slug = "tdesign-playground"
+        job = self.waiting(slug, "first")
+        self.assertEqual(job["host"], "tdesign-playground.example.test")
+        self.assertFalse(manual.list_sites(self.published))
+        self.assertIsNone(jobs.status(self.published, job["job"]))
+        with jobs.database(self.published) as db:
+            deadline = db.execute("SELECT deadline FROM deployment_jobs").fetchone()[0]
+        jobs.process(self.incoming, self.published, lambda *_: False, manual.promote, deadline)
+        jobs.retry(self.published, job["job"])
+        jobs.process(self.incoming, self.published, lambda *_: True, manual.promote, deadline + 1)
+        site, = manual.list_sites(self.published)
+        index = self.published / ".hosts" / job["host"] / "current" / "index.html"
+        self.assertEqual(index.read_text(), "first")
+        self.waiting(slug, "second", site["release"])
+        self.assertEqual(index.read_text(), "first")
+        jobs.process(self.incoming, self.published, lambda *_: True, manual.promote, deadline)
+        self.assertEqual(index.read_text(), "second")
+        self.assertEqual(manual.list_sites(self.published)[0]["url"], site["url"])
+        with self.assertRaises(ValueError):
+            self.waiting("upload", "reserved")
+
+    def test_newer_job_and_admin_close_override_waiting(self):
+        first = self.waiting("web", "old")
+        self.waiting("web", "new")
+        with self.assertRaises(ValueError):
+            jobs.retry(self.published, first["job"])
+        jobs.process(self.incoming, self.published, lambda *_: True, manual.promote, time.time() + 60)
+        site, = manual.list_sites(self.published)
+        self.assertEqual((self.published / "manual/web/current/index.html").read_text(), "new")
+        self.waiting("web", "third", site["release"])
+        manual.manage(self.incoming, self.published, "web", "unpublish", site["release"], "admin")
+        jobs.process(self.incoming, self.published, lambda *_: True, manual.promote, time.time() + 60)
+        self.assertFalse((self.published / "manual/web/current").is_symlink())
 
     def test_workers_bind_after_validation_and_before_promotion(self):
         first = self.deploy()

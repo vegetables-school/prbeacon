@@ -64,7 +64,7 @@ https:// {
 		host prbeacon-origin.{$PREVIEW_REPOSITORY_ROOT:invalid.invalid}
 		header X-Prbeacon-Key {$PRBEACON_WORKER_SECRET:disabled}
 		not header X-Prbeacon-Key disabled
-		header_regexp workerHost X-Prbeacon-Host ^[a-z0-9][a-z0-9-]{0,62}[.][a-z0-9][a-z0-9-]{0,62}[.]{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$
+		header_regexp workerHost X-Prbeacon-Host ^[a-z0-9][a-z0-9-]{0,62}[.]([a-z0-9][a-z0-9-]{0,62}[.])?{$PREVIEW_REPOSITORY_ROOT_PATTERN:invalid[.]invalid}$
 		method GET HEAD
 	}
 	handle @worker {

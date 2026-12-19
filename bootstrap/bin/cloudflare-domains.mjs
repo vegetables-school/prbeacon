@@ -143,10 +143,10 @@ const manualGrants = new Map()
 export function grantManualDomain(root, slug, domain) {
   const manager = previewDomains(root)
   if (!manager) return null
-  const [group, address] = slug.split('.')
+  const host = [...slug.split('.').reverse(), domain].join('.')
   const ticket = randomUUID()
   const grant = { ticket, root, cancel: () => manualGrants.delete(ticket),
-    bind: () => manager.ensureDomain(`${address}.${group}.${domain}`, 'manual/' + slug) }
+    bind: () => manager.ensureDomain(host, 'manual/' + slug) }
   manualGrants.set(ticket, grant)
   return grant
 }
@@ -378,8 +378,7 @@ export function serveRepositoryDomains(root, email) {
       if (!address || !/^[1-9]\d{0,9}$/.test(pr || '') ||
           (address !== 'pr-' + pr && (!/^[a-z0-9](?:[a-z0-9-]{0,14}[a-z0-9])?$/.test(address || '') ||
             /^pr-[0-9]+$/.test(address)))) throw new Error('PR 编号或地址标识无效。')
-      await manager.ensureDomain(address + '.' + name, id + '/' + pr)
-      return name
+      return { name, ready: await manager.ensureDomain(address + '.' + name, id + '/' + pr) }
     }
     if (tunnel) {
       const key = `${tunnel}/${name}`
@@ -418,14 +417,20 @@ export function serveRepositoryDomains(root, email) {
   }
 
   const worker = createServer({ headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 1000 }, async (request, response) => {
+    if (request.method === 'HEAD' && request.url === '/ready' && request.headers.host === 'localhost') {
+      try {
+        const ready = await previewDomains(root)?.ready(request.headers['x-prbeacon-host'], request.headers['x-prbeacon-owner'])
+        response.writeHead(ready ? 204 : 202).end()
+      } catch { response.writeHead(503).end() }
+      return
+    }
     const ticket = /^\/manual\/([a-f0-9-]{36})$/.exec(request.url)?.[1]
     if (ticket && request.method === 'POST' && request.headers.host === 'localhost') {
       const grant = manualGrants.get(ticket)
       if (!grant || grant.root !== root) return response.writeHead(403).end()
       grant.cancel()
       try {
-        await grant.bind()
-        response.writeHead(204).end()
+        response.writeHead(await grant.bind() ? 204 : 202).end()
       } catch (error) {
         grant.error = error
         response.writeHead(503).end()
@@ -446,6 +451,7 @@ export function serveRepositoryDomains(root, email) {
     try {
       const name = await provision(path[1], path[2], request.headers['x-prbeacon-pr'], request.headers['x-prbeacon-address'])
       if (name === false) response.writeHead(403).end()
+      else if (name?.name) response.writeHead(name.ready ? 200 : 202).end(name.name)
       else response.end(name ?? '')
     } catch (error) {
       console.error('仓库域名配置失败：%s', error.message)

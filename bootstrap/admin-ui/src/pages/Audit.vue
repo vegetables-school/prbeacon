@@ -17,12 +17,14 @@ const actions = {
   login: '登录', logout: '退出', 'bind-authy': '绑定 Authy', 'recover-authy': '开始恢复',
   'issue-owner-recovery': '控制台签发恢复码', 'restore-auth-state': '清理恢复的旧会话',
   'invite-user': '邀请用户', 'reissue-invite': '重发邀请', 'disable-user': '停用用户', 'enable-public-admin': '启用公网管理',
+  'manual-site-deploy': '上传手动站点', 'manual-site-retry': '重试部署', 'manual-domain-create': '创建站点分组',
+  'manual-site-unpublish': '下线站点', 'manual-site-delete': '删除站点', 'manual-site-reopen': '重新开启站点',
   'preview-unpublish': '关闭预览', 'preview-reopen': '重新开启预览', 'preview-delete': '永久删除预览',
   'update-release-source': '修改更新源', 'update-ghcr-credentials': '更新 GHCR 读取凭据', 'install-version': '安装版本', save: '保存发布配置',
   'save-cloudflare': '保存预览域设置', 'save-rate-policy': '保存限额', 'enable-renewal': '配置证书',
   apply: '应用发布配置', restart: '重启发布服务', status: '查询发布服务',
 }
-const outcomes = { requested: '已提交', success: '成功', failed: '失败' }
+const outcomes = { waiting: '等待 HTTPS', requested: '已提交', success: '成功', failed: '失败' }
 const options = (values) => Object.entries(values).map(([value, label]) => ({ label, value }))
 const date = (value) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' }).format(new Date(value))
 

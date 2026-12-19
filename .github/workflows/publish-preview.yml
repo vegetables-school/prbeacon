@@ -29,7 +29,7 @@ jobs:
     steps:
       - name: Publish the original GitHub artifact
         id: preview
-        uses: vegetables-school/prbeacon-action@666b55a41ddfe1cca9b296194512307f88514db1
+        uses: vegetables-school/prbeacon-action@e80813f1be59c686b8e9a71ce3dfe7cb8f595c02
         with:
           upload-url: ${{ vars.PREVIEW_UPLOAD_URL }}
           github-token: ${{ github.token }}

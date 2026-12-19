@@ -1,9 +1,11 @@
 <script setup>
+import DeploymentQueue from './DeploymentQueue.vue'
 import { computed, onMounted, ref } from 'vue'
 import { Checkbox as TCheckbox, MessagePlugin, Table as TTable, RadioGroup as TRadioGroup, Select as TSelect } from 'tdesign-vue-next'
 import { api } from '../api'
 import { formatBytes, formatTime } from '../format'
 
+const queue = ref(null)
 const emit = defineEmits(['unauthorized'])
 const rows = ref([])
 const loading = ref(false)
@@ -35,7 +37,7 @@ const columns = [
   { colKey: 'operation', title: '操作', minWidth: 230 },
 ]
 const validSlug = computed(() => /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(slug.value))
-const siteKey = computed(() => `${group.value}.${slug.value}`)
+const siteKey = computed(() => group.value === '@' ? slug.value : `${group.value}.${slug.value}`)
 const selectedDomain = computed(() => domains.value.find((item) => item.label === group.value))
 const previewAddress = computed(() => selected.value?.url ||
   (selectedDomain.value && validSlug.value ? `https://${slug.value}.${selectedDomain.value.domain}/` : ''))
@@ -81,6 +83,7 @@ async function refresh() {
     baseDomain.value = config.value?.rootDomain ?? ''
     mode.value = config.value?.mode ?? 'disabled'
     domains.value = config.value?.domains ?? []
+    if (mode.value === 'workers') domains.value.unshift({ label: '@', domain: baseDomain.value })
     if (config.status === 'rejected') failure(config.reason)
   }
   catch (reason) { failure(reason) }
@@ -90,8 +93,8 @@ function edit(row = null) {
   editorError.value = ''
   editor.value = true
   selected.value = row
-  slug.value = row?.slug.split('.')[1] ?? ''
-  group.value = row?.slug.split('.')[0] ?? selectedDomain.value?.label ?? domains.value[0]?.label ?? ''
+  slug.value = row?.slug.split('.').at(-1) ?? ''
+  group.value = row ? (row.slug.includes('.') ? row.slug.split('.')[0] : '@') : selectedDomain.value?.label ?? domains.value[0]?.label ?? ''
   file.value = null
   if (fileInput.value) fileInput.value.value = ''
   result.value = null
@@ -120,8 +123,16 @@ async function upload() {
     editor.value = false
     file.value = null
     if (fileInput.value) fileInput.value.value = ''
+    if (result.value.phase === 'waiting') {
+      const pending = result.value
+      result.value = null
+      queue.value.track(pending)
+      MessagePlugin.info('ZIP 已保存，正在等待 HTTPS 生效。可离开页面，服务会自动发布。')
+      return
+    }
     MessagePlugin.success(selected.value ? '已更新 ZIP，访问地址不变。' : '站点已发布。')
     await refresh()
+    queue.value?.load()
   } catch (reason) {
     if (reason.status === 401) emit('unauthorized')
     else editorError.value = reason.message
@@ -146,6 +157,7 @@ onMounted(refresh)
 
 <template>
   <section>
+    <DeploymentQueue ref="queue" kind="manual" @completed="refresh" @unauthorized="emit('unauthorized')" />
     <div class="page-heading">
       <div><h1>手动站点</h1><p>上传静态网站，后续更新 ZIP 可保留原地址。</p></div>
       <div class="settings-actions">
@@ -154,7 +166,7 @@ onMounted(refresh)
       </div>
     </div>
     <t-alert v-if="error" theme="error" :message="error" />
-    <t-alert v-if="result" theme="success"><a :href="result.url" target="_blank" rel="noopener noreferrer">{{ result.url }} ↗</a></t-alert>
+    <t-alert v-if="result?.url" theme="success"><a :href="result.url" target="_blank" rel="noopener noreferrer">{{ result.url }} ↗</a></t-alert>
     <t-dialog :visible="editor" :header="selected ? '更新 ZIP' : '新建站点'" width="min(540px, 94vw)"
       :confirm-btn="{ content: selected ? '上传并更新' : '新建并部署', loading: uploading, disabled: !valid }"
       :cancel-btn="{ disabled: uploading }" :close-btn="!uploading" :close-on-overlay-click="false"
@@ -162,9 +174,9 @@ onMounted(refresh)
       <div class="form-stack">
         <t-alert v-if="editorError" theme="error" :message="editorError" />
         <div v-if="!selected" class="field">
-          <span>二级域名</span>
+          <span>地址后缀</span>
           <div class="domain-row">
-            <t-select v-model="group" :options="domains.map(item => ({ label: item.domain, value: item.label }))"
+            <t-select v-model="group" :options="domains.map(item => ({ label: item.label === '@' ? item.domain + '（直接使用）' : item.domain, value: item.label }))"
               :placeholder="domains.length ? '选择二级域名' : '请先创建二级域名'" :disabled="uploading || !domains.length" />
             <t-button variant="outline" :disabled="uploading" @click="openDomain">创建二级域名</t-button>
           </div>

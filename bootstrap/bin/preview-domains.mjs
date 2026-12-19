@@ -1,7 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { setTimeout as delay } from 'node:timers/promises'
 import { hostname, stat } from './config.mjs'
 
 const domainLimit = 100
@@ -83,6 +82,8 @@ function eligible(root, row, now) {
   if (!stat(path)?.isFile()) return false
   const db = new DatabaseSync(path, { readOnly: true })
   try {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='deployment_jobs'").get() &&
+        db.prepare("SELECT 1 FROM deployment_jobs WHERE host=? AND phase!='ready' AND created>?").get(row.host, (now - day) / 1000)) return false
     const manual = repo === 'manual'
     const data = manual
       ? db.prepare('SELECT record,pending FROM manual_sites WHERE slug=?').get(key)
@@ -96,7 +97,7 @@ function eligible(root, row, now) {
   } finally { db.close() }
 }
 
-export function domainManager(root, cfg, api, { request = fetch, wait = delay, clock = Date.now } = {}) {
+export function domainManager(root, cfg, api, { request = fetch, clock = Date.now } = {}) {
   const { zone, account, service, domain } = cfg
   if (!id.test(zone) || !id.test(account) || !label.test(service || '')) throw new Error('Workers 域名配置无效。')
   const key = scope(cfg)
@@ -115,11 +116,14 @@ export function domainManager(root, cfg, api, { request = fetch, wait = delay, c
 
   async function ensureDomain(host, owner) {
     const [address, group, ...rest] = hostname(host).split('.')
-    if (owner !== 'manual/' + group + '.' + address && !/^[1-9]\d{0,19}\/[1-9]\d{0,9}$/.test(owner)) {
+    const direct = host === address + '.' + domain
+    const manualOwner = 'manual/' + (direct ? address : group + '.' + address)
+    const prOwner = !direct && /^[1-9]\d{0,19}\/[1-9]\d{0,9}$/.test(owner)
+    if (owner !== manualOwner && !prOwner) {
       throw new Error('无效的域名归属。')
     }
-    if (rest.join('.') !== domain || !label.test(address) || !label.test(group) ||
-        ['admin', 'upload', 'preview', 'login', 'www', 'api'].includes(group) || address === 'prbeacon-edge-check') {
+    if ((!direct && (rest.join('.') !== domain || !label.test(group))) || !label.test(address) ||
+        ['admin', 'upload', 'preview', 'login', 'www', 'api', 'prbeacon-origin'].includes(direct ? address : group) || address === 'prbeacon-edge-check') {
       throw new Error('不允许绑定该预览域名。')
     }
     await serialized(account, async () => {
@@ -142,17 +146,19 @@ export function domainManager(root, cfg, api, { request = fetch, wait = delay, c
         ledger(root, db => db.prepare('UPDATE bindings SET touched=? WHERE host=?').run(clock(), host))
       }
     })
-    for (let attempt = 0; attempt < 8; attempt++) {
-      if (attempt) await wait(3000)
-      try {
-        const response = await request(`https://${host}/.well-known/prbeacon-edge`, {
-          method: 'HEAD', redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(4000),
-        })
-        if (response.status === 204 && response.headers.has('cf-ray') &&
-            response.headers.get('x-prbeacon-worker') === host) return
-      } catch { /* Allow DNS and TLS to propagate before retrying. */ }
-    }
-    throw new Error('Workers 域名已保留，证书、真实 IP 或 Tunnel 尚未就绪，请稍后重试。')
+    return ready(host, owner)
+  }
+
+  async function ready(host, owner) {
+    const row = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(host))
+    if (!row || row.scope !== key || row.owner !== owner) return false
+    try {
+      const response = await request(`https://${host}/.well-known/prbeacon-edge`, {
+        method: 'HEAD', redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(4000),
+      })
+      return response.status === 204 && response.headers.has('cf-ray') &&
+        response.headers.get('x-prbeacon-worker') === host
+    } catch { return false }
   }
 
   async function refreshUsage() {
@@ -190,5 +196,5 @@ export function domainManager(root, cfg, api, { request = fetch, wait = delay, c
     }
     if (failed) throw new Error(`${failed} 个 Workers 绑定无法确认或回收，将在下次同步时重试。`)
   }
-  return { ensureDomain, reconcile, refreshUsage }
+  return { ensureDomain, ready, reconcile, refreshUsage }
 }

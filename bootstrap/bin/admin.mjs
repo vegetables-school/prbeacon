@@ -12,7 +12,7 @@ import { openAdminAudit } from './admin-audit.mjs'
 import { readRepositories } from './repositories.mjs'
 import { activeConfig } from './deployment.mjs'
 import { hasVerifiedDraftDns, renewalEnabled } from './renewal.mjs'
-import { manualSiteCommand, maxManualUpload } from './admin-manual-sites.mjs'
+import { deploymentJobs, manualSiteCommand, maxManualUpload } from './admin-manual-sites.mjs'
 import { listPreviews, listProjects, previewHealth, queryPreviewRecords } from './admin-previews.mjs'
 import { readRatePolicy } from './rate-policy.mjs'
 import { monitorResources } from './admin-metrics.mjs'
@@ -245,6 +245,10 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       }
       if (url.pathname === '/api/session') return json(200, access.status(accessCookie))
       if (!authorized()) return json(401, { message: '请先登录管理后台。' })
+      if (url.pathname === '/api/deployments') {
+        try { return json(200, deploymentJobs(directory)) }
+        catch { return json(503, { message: '无法读取部署任务，请稍后重试。' }) }
+      }
       if (url.pathname === '/api/manual-domains') {
         try { return json(200, listManualDomains(directory)) }
         catch (error) { return json(400, { message: error.message }) }
@@ -430,7 +434,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
         } else {
           fields = await readForm(request)
           operation = fields.operation
-          if (!['unpublish', 'reopen', 'delete'].includes(operation)) return json(400, { message: '无效的站点操作。' })
+          if (!['unpublish', 'reopen', 'delete', 'retry'].includes(operation)) return json(400, { message: '无效的站点操作。' })
         }
         // Identity comes from the verified Access configuration, never from the form.
         fields.actor = accessLogin.email
@@ -440,7 +444,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
         record('manual-site-' + operation, target, 'requested')
         try {
           const site = await manualSiteCommand(directory, operation, fields, operation === 'deploy' ? request : undefined)
-          record('manual-site-' + operation, target, 'success')
+          record('manual-site-' + operation, target, site.phase === 'waiting' ? 'waiting' : 'success')
           return json(200, site)
         } catch (error) {
           record('manual-site-' + operation, target, 'failed')

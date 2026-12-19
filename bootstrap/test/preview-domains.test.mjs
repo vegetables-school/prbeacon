@@ -123,10 +123,28 @@ test('zone usage includes unrelated services; quota blocks only new addresses', 
   assert.equal(f.status().domains, null)
 })
 
+test('a single label is manual-only, checks ownership and never replaces existing DNS', async t => {
+  const f = fixture(t)
+  const name = 'tdesign-playground.example.test'
+  const owner = 'manual/tdesign-playground'
+  await assert.rejects(f.manager.ensureDomain(name, '42/4'))
+  await assert.rejects(f.manager.ensureDomain('upload.example.test', 'manual/upload'))
+  f.dns.push({ type: 'CNAME' })
+  await assert.rejects(f.manager.ensureDomain(name, owner), /同名/)
+  assert.equal(f.writes.length, 0)
+  f.dns.length = 0
+  f.ready = false
+  assert.equal(await f.manager.ensureDomain(name, owner), false)
+  f.ready = true
+  assert.equal(await f.manager.ready(name, 'manual/other'), false)
+  assert.equal(await f.manager.ready(name, owner), true)
+  assert.equal(f.writes.length, 1)
+})
+
 test('failed HTTPS retains a retryable binding; only abandoned reservations expire after 24h', async t => {
   const f = fixture(t)
   f.ready = false
-  await assert.rejects(f.manager.ensureDomain(host, '42/4'), /尚未就绪/)
+  assert.equal(await f.manager.ensureDomain(host, '42/4'), false)
   f.now += 23 * hour
   await f.manager.reconcile()
   f.ready = true
@@ -197,6 +215,7 @@ test('Worker forwards only read requests to the fixed origin, checks source IP a
   assert.equal((await call(host,'PUT')).status,405)
   assert.equal((await call('upload.example.test','GET')).status,404)
   assert.equal(calls,0)
+  assert.equal((await call('tdesign-playground.example.test','GET')).status,429)
   const limited = await call(host,'GET')
   assert.equal(limited.status,429)
   assert.equal(limited.headers.get('retry-after'),'100')
@@ -229,6 +248,7 @@ test('a failed deletion does not block the next site, and retries retain ownersh
 test('private socket routes verified PRs and one-time manual grants to the same Worker', async t => {
   const { root } = configure(t)
   const domains = []
+  let ready = true
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const path = new URL(url)
     if (path.hostname === 'api.github.com' && path.pathname === '/repositories/42') {
@@ -236,7 +256,7 @@ test('private socket routes verified PRs and one-time manual grants to the same 
         visibility: 'public', private: false, disabled: false })
     }
     if (path.pathname === '/.well-known/prbeacon-edge') {
-      return new Response(null, { status: 204, headers: { 'cf-ray': 'fixture', 'x-prbeacon-worker': path.hostname } })
+      return new Response(null, { status: ready ? 204 : 503, headers: { 'cf-ray': 'fixture', 'x-prbeacon-worker': path.hostname } })
     }
     if (path.pathname.endsWith('/graphql')) return Response.json({ data: null })
     if (path.pathname.endsWith('/dns_records')) return Response.json({ success: true, result: [] })
@@ -251,7 +271,7 @@ test('private socket routes verified PRs and one-time manual grants to the same 
   t.after(stop)
   const call = (path, fields = {}) => new Promise((resolve, reject) => {
     const client = httpRequest({ socketPath: join(root, 'state/domain-provisioning/provision.sock'),
-      method: 'POST', path, headers: { Host: 'localhost', ...fields } }, res => {
+      method: path === '/ready' ? 'HEAD' : 'POST', path, headers: { Host: 'localhost', ...fields } }, res => {
       res.resume()
       res.once('end', () => resolve(res.statusCode))
     })
@@ -266,4 +286,13 @@ test('private socket routes verified PRs and one-time manual grants to the same 
   assert.equal(await call('/manual/' + grant.ticket), 204)
   assert.equal(await call('/manual/' + grant.ticket), 403)
   assert.deepEqual(domains.map(d => [d.hostname, d.service]), [[host, cfg.service], [manual, cfg.service]])
+  ready = false
+  assert.equal(await call('/42/org/repo', headers), 202)
+  const single = grantManualDomain(root, 'landing', cfg.domain)
+  assert.equal(await call('/manual/' + single.ticket), 202)
+  const probe = { 'X-Prbeacon-Host': 'landing.example.test', 'X-Prbeacon-Owner': 'manual/landing' }
+  assert.equal(await call('/ready', probe), 202)
+  ready = true
+  assert.equal(await call('/ready', probe), 204)
+  assert.equal(await call('/ready', { ...probe, 'X-Prbeacon-Owner': '42/4' }), 202)
 })

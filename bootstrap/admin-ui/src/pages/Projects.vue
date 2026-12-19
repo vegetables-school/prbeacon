@@ -1,4 +1,5 @@
 <script setup>
+import DeploymentQueue from './DeploymentQueue.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Empty as TEmpty, Pagination as TPagination, Table as TTable } from 'tdesign-vue-next'
 import { api } from '../api'
@@ -54,6 +55,7 @@ onMounted(refresh)
 
 <template>
   <section>
+    <DeploymentQueue kind="pr" @completed="refresh" @unauthorized="emit('unauthorized')" />
     <div class="page-heading">
       <div><h1>项目管理</h1><p>按仓库查看预览状态和最近活动。</p></div>
       <t-button variant="outline" :loading="loading" @click="refresh">刷新项目</t-button>

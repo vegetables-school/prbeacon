@@ -79,6 +79,8 @@ def manage_preview(incoming_root, releases_root, operation, repository_id, numbe
         active = os.readlink(current) if current.is_symlink() else None
         if (active or record.get("release")) != expected:
             raise ValueError("Preview changed. Refresh before managing it.")
+        from preview import jobs
+        jobs.cancel(pr)
         changed_at = utc_string(datetime.now(timezone.utc).timestamp())
         release = pr / expected
         if operation == "reopen":

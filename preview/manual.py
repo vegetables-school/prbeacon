@@ -16,6 +16,7 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 
+from preview import jobs
 from preview.rate_limits import RateLimits, QuotaExceeded
 from preview.catalog import connect
 from preview.publish import DomainConnection, extract
@@ -23,7 +24,7 @@ from preview.storage import (ARCHIVE_LIMIT, EXTRACTED_LIMIT, RELEASE_AGE, REPOSI
                              repository_lock, reserve_disk, tree_bytes, utc_string)
 
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"
-SLUG = re.compile(rf"{LABEL}[.]{LABEL}")
+SLUG = re.compile(rf"{LABEL}(?:[.]{LABEL})?")
 VERSION = re.compile(r"[a-f0-9]{32}-[a-f0-9]{64}")
 
 
@@ -41,6 +42,8 @@ def database(root):
 def checked_slug(slug):
     if not isinstance(slug, str) or not SLUG.fullmatch(slug):
         raise ValueError("二级域名和地址标识各需为 1–32 位小写字母、数字或连字符，首尾为字母或数字。")
+    if slug in {"admin", "login", "upload", "api", "www", "preview", "prbeacon-origin", "prbeacon-edge-check"}:
+        raise ValueError("此地址由系统保留。")
     return slug
 
 
@@ -102,10 +105,31 @@ def ensure_manual_domain(ticket):
     with closing(DomainConnection(socket)) as conn:
         try:
             conn.request("POST", "/manual/" + ticket)
-            if conn.getresponse().status != 204:
+            status = conn.getresponse().status
+            if status == 202:
+                return False
+            if status != 204:
                 raise ValueError("域名绑定失败，请检查 Workers 配置。")
+            return True
         except http.client.HTTPException as error:
             raise ValueError("无法确认域名绑定结果。") from error
+
+
+def promote(path, record):
+    root, slug = path.parent.parent, path.name
+    route = root / ".hosts" / record["host"]
+    target = f"../manual/{slug}"
+    with closing(database(root)) as db:
+        previous = record_at(db, root, slug)
+        if not os.path.lexists(route):
+            route.symlink_to(target, target_is_directory=True)
+        elif not route.is_symlink() or os.readlink(route) != target:
+            raise ValueError("预览地址已被占用。")
+        record.update(deployedAt=utc_string(time.time()), expiresAt=utc_string(time.time() + RELEASE_AGE))
+        with db:
+            save(db, slug, previous or {"slug": slug}, pending=record)
+        jobs.activate(path, record["release"])
+        return present(root, record_at(db, root, slug))
 
 
 def deploy(incoming, root, slug, actor, stream, expected, *, create=False, domain=None, expected_bytes=None, ticket=None):
@@ -123,11 +147,13 @@ def deploy(incoming, root, slug, actor, stream, expected, *, create=False, domai
             raise ValueError("站点名已被占用，或站点不存在。请刷新列表。")
         if (previous or {}).get("release", "") != expected:
             raise ValueError("站点部署已变更，请刷新后重试。")
-        group, address = slug.split('.')
-        if len(f"{address}.{group}.{domain}") > 253:
+        if "." not in slug and not ticket:
+            raise ValueError("单层地址需要启用 Workers。")
+        requested = ".".join([*reversed(slug.split(".")), domain])
+        if len(requested) > 253:
             raise ValueError("完整预览域名过长，请缩短地址标识或二级域名。")
-        host = (previous or {}).get("host", f"{address}.{group}.{domain}")
-        if previous and host != f"{address}.{group}.{domain}":
+        host = (previous or {}).get("host", requested)
+        if previous and host != requested:
             raise ValueError("预览根域名已变更，请先恢复原域名或使用新的站点名。")
         hosts = root / ".hosts"
         hosts.mkdir(exist_ok=True)
@@ -166,25 +192,20 @@ def deploy(incoming, root, slug, actor, stream, expected, *, create=False, domai
                 site = Path(staging) / "site"
                 site.mkdir()
                 extract(archive, site)
-                if ticket:
-                    ensure_manual_domain(ticket)
+                ready = not ticket or ensure_manual_domain(ticket)
                 digest = checksum.hexdigest()
-                if previous and previous.get("digest") == digest and (path / "current").is_symlink():
+                if ready and previous and previous.get("digest") == digest and (path / "current").is_symlink():
+                    jobs.cancel(path)
                     return present(root, previous)
                 release = uuid.uuid4().hex + "-" + digest
                 record = {"slug": slug, "actor": actor, "source": "admin-manual",
-                          "release": release, "digest": digest, "host": host,
-                          "deployedAt": utc_string(time.time()), "expiresAt": utc_string(time.time() + RELEASE_AGE)}
+                          "release": release, "digest": digest, "host": host}
                 site.rename(path / release)
-                with db:
-                    save(db, slug, previous or {"slug": slug}, pending=record)
-                if not os.path.lexists(route):
-                    route.symlink_to(target, target_is_directory=True)
-                pointer = path / (".current-" + uuid.uuid4().hex)
-                pointer.symlink_to(release, target_is_directory=True)
-                os.replace(pointer, path / "current")
-                record = record_at(db, root, slug)
-                return present(root, record)
+                if not ready:
+                    return jobs.enqueue(path, host, record)
+                result = promote(path, record)
+                jobs.cancel(path)
+                return result
         finally:
             shutil.rmtree(receipt)
 
@@ -200,6 +221,7 @@ def manage(incoming, root, slug, operation, expected, actor, *, now=None):
         path = site_path(root, slug)
         current = path / "current"
         changed = time.time() if now is None else now
+        jobs.cancel(path)
         record["lastOperator"] = actor
         if operation == "reopen":
             from preview.catalog import timestamp
@@ -264,7 +286,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("incoming", type=Path)
     parser.add_argument("root", type=Path)
-    parser.add_argument("operation", choices=("list", "deleted", "deploy", "unpublish", "reopen", "delete"))
+    parser.add_argument("operation", choices=("retry", "list", "deleted", "deploy", "unpublish", "reopen", "delete"))
     parser.add_argument("--slug", default="")
     parser.add_argument("--domain", default="")
     parser.add_argument("--domain-ticket")
@@ -276,7 +298,9 @@ def main():
     try:
         if Path(os.environ.get("PREVIEW_RATE_POLICY", "/run/preview-policy/limits.json")).with_name("update-maintenance").exists():
             raise ValueError("正在更新服务，请稍后重试。")
-        if args.operation in ("list", "deleted"):
+        if args.operation == "retry":
+            result = jobs.retry(args.root, args.slug)
+        elif args.operation in ("list", "deleted"):
             result = list_sites(args.root, args.operation == "deleted")
         elif args.operation == "deploy":
             if not 0 < args.length <= ARCHIVE_LIMIT:
