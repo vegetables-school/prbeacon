@@ -372,14 +372,18 @@ onMounted(load)
       </div>
       <t-card title="Cloudflare 预览域名" :bordered="false" class="service-card">
         <template v-if="workers">
-          <p class="settings-hint muted">PR 和手动站点共用 {{ workers.service }}。每个新地址绑定一个域名，更新时复用。删除或到期后自动回收绑定。</p>
+          <p class="settings-hint muted">PR 和手动站点共用 {{ workers.service }}。每个新地址绑定一个域名，更新时复用。删除或到期下线满 24 小时后按小时检查解绑，期间重新部署可复用原地址。</p>
           <div class="settings-actions">
             <t-tag :theme="workers.domainWarning ? 'warning' : 'default'">区域域名 {{ workers.domains ?? '未知' }} / {{ workers.domainLimit }}</t-tag>
             <t-tag :theme="workers.requestWarning ? 'warning' : 'default'">账户今日请求 {{ workers.requests ?? '未知' }} / {{ workers.requestLimit }}</t-tag>
+            <t-tag :theme="workers.certificateWarning ? 'warning' : 'default'">高级证书 {{ workers.certificateUsed == null ? '未知' : workers.certificateUsed + ' / ' + workers.certificateLimit }}</t-tag>
             <t-button variant="outline" size="small" :loading="busy === 'worker-usage'" :disabled="Boolean(busy) || !config.cloudflare.enabled" @click="refreshUsage">刷新用量</t-button>
             <span class="muted">每小时同步 · 请求量按 UTC 日估算</span>
           </div>
           <t-alert v-if="workers.domainWarning || workers.requestWarning" theme="warning" message="Workers 用量已达免费额度的 80% 或以上。域名满额时暂停新建，请求耗尽后访问可能中断。不会自动升级。" />
+          <t-alert v-if="workers.certificateWarning" theme="warning" message="高级证书用量已达配额的 80% 或以上，请在 Cloudflare 核对证书归属。" />
+          <p v-if="workers.certificateUsed == null" class="muted">证书用量暂不可用，请检查只读监测配置或刷新用量。</p>
+          <p v-else-if="workers.residualCertificates" class="muted">有 {{ workers.residualCertificates }} 个已解绑地址仍有匹配证书，请在 Cloudflare 核对。系统不会删除证书。</p>
           <p v-if="workers.domains == null || workers.requests == null" class="muted">统计未同步或权限不足，请检查域名读取和账户分析权限。</p>
         </template>
         <p v-else class="settings-hint muted">每个仓库首次发布时自动配置通配解析和证书，例如 <code>pr-4.owner-repo.{{ config.previewDomain || 'example.com' }}</code>。预览别名沿用原设置。</p>

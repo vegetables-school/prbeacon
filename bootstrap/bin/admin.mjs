@@ -444,13 +444,6 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
         record('manual-site-' + operation, target, 'requested')
         try {
           const site = await manualSiteCommand(directory, operation, fields, operation === 'deploy' ? request : undefined)
-          if (operation === 'delete') {
-            // Local deletion has committed. A provider failure must not undo it.
-            try {
-              const manager = previewDomains(directory)
-              if (manager) site.domainReleased = await manager.releaseManual(site)
-            } catch { site.domainReleased = false }
-          }
           record('manual-site-' + operation, target, site.phase === 'waiting' ? 'waiting' : 'success')
           return json(200, site)
         } catch (error) {

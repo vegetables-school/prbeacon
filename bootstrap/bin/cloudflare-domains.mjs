@@ -134,16 +134,15 @@ export function previewDomains(root) {
     throw new Error('请先保存当前预览根域名的 Cloudflare 配置。')
   }
   const mode = process.env.PRBEACON_CERTIFICATE_CLEANUP
-  const certificateRequest = ['audit', 'delete'].includes(mode) ? (path, method = 'GET') => {
+  const certificateRequest = mode === 'audit' ? path => {
     const file = join(root, '.local', 'worker-certificates.token')
     const info = stat(file)
     if (!info?.isFile() || (info.mode & 0o077)) throw new Error('证书凭据不可用。')
     const credential = readFileSync(file, 'utf8').trim()
-    if (!tokenPattern.test(credential) || (method !== 'GET' && mode !== 'delete')) throw new Error('禁止证书操作。')
-    return cloudflareRequest(credential, path, undefined, method)
+    if (!tokenPattern.test(credential)) throw new Error('禁止证书操作。')
+    return cloudflareRequest(credential, path, undefined, 'GET')
   } : null
-  return domainManager(root, { ...settings, zone: saved.zoneId, domain: saved.root, certificateRequest,
-    deleteCertificates: mode === 'delete' },
+  return domainManager(root, { ...settings, zone: saved.zoneId, domain: saved.root, certificateRequest },
     (path, body, method) => cloudflareRequest(token, path, body, method))
 }
 
@@ -156,7 +155,7 @@ export function grantManualDomain(root, slug, domain) {
   const host = [...slug.split('.').reverse(), domain].join('.')
   const ticket = randomUUID()
   const grant = { ticket, root, cancel: () => manualGrants.delete(ticket),
-    bind: recycle => manager.ensureDomain(host, 'manual/' + slug, { recycle }) }
+    bind: () => manager.ensureDomain(host, 'manual/' + slug) }
   manualGrants.set(ticket, grant)
   return grant
 }
@@ -442,7 +441,7 @@ export function serveRepositoryDomains(root, email) {
       if (!grant || grant.root !== root) return response.writeHead(403).end()
       grant.cancel()
       try {
-        response.writeHead(await grant.bind(request.headers['x-prbeacon-recycle'] === '1') ? 204 : 202).end()
+        response.writeHead(await grant.bind() ? 204 : 202).end()
       } catch (error) {
         grant.error = error
         response.writeHead(503).end()

@@ -37,7 +37,7 @@ const states = {
   offline: { label: '已下线', theme: 'warning' },
 }
 const management = {
-  delete: { title: '删除部署', confirm: '确认删除', theme: 'danger', detail: '此 PR 的全部预览版本和文件将被删除。' },
+  delete: { title: '删除部署', confirm: '确认删除', theme: 'danger', detail: '此 PR 的全部预览版本和文件将被删除。若使用 Workers，原域名绑定保留 24 小时，期间同一 PR 可复用原地址。' },
   unpublish: { title: '关闭预览', confirm: '确认关闭', theme: 'danger', detail: '公网链接将停止访问，已发布的文件会保留。' },
   reopen: { title: '重新开启预览', confirm: '确认开启', theme: 'primary', detail: '服务端验证 PR 仍开放且当前 SHA 与产物一致后，将恢复原公开链接。' },
 }

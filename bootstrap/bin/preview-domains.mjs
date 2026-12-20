@@ -1,4 +1,4 @@
-import { usesCertificate, workerCertificates } from './worker-certificates.mjs'
+import { workerCertificates } from './worker-certificates.mjs'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -41,6 +41,8 @@ function ledger(root, fn) {
       CREATE TABLE IF NOT EXISTS worker_certificates (
         scope TEXT, host TEXT, owner TEXT, resource TEXT, cert TEXT, released INTEGER, checked INTEGER,
         PRIMARY KEY(scope, host));
+      CREATE TABLE IF NOT EXISTS certificate_usage (
+        scope TEXT PRIMARY KEY, used INTEGER, allocated INTEGER, residual INTEGER, checked INTEGER);
       CREATE TABLE IF NOT EXISTS usage (scope TEXT PRIMARY KEY, domains INTEGER, requests INTEGER, checked INTEGER, sampled INTEGER);`)
     return fn(db)
   } finally { db.close() }
@@ -49,12 +51,18 @@ function ledger(root, fn) {
 function scope({ account, zone, service }) { return [account, zone, service].join('/') }
 
 export function usageStatus(root, cfg, now = Date.now()) {
-  const row = ledger(root, db => db.prepare('SELECT * FROM usage WHERE scope=?').get(scope(cfg)))
+  const row = ledger(root, db => db.prepare(`
+    SELECT u.*, c.used, c.allocated, c.residual, c.checked AS audited
+    FROM usage u LEFT JOIN certificate_usage c USING(scope) WHERE u.scope=?`).get(scope(cfg)))
+  const audited = row?.audited != null && now - row.audited < 2 * hour
   const fresh = row && now - row.checked < 2 * hour
   const domains = fresh ? row.domains : null
   const requests = row && now - row.sampled < 2 * hour &&
     Math.floor(row.sampled / day) === Math.floor(now / day) ? row.requests : null
   return { service: cfg.service, domains, requests, checked: row?.checked, domainLimit, requestLimit,
+    certificateUsed: audited ? row.used : null, certificateLimit: audited ? row.allocated : null,
+    certificateWarning: audited && row.allocated > 0 && row.used >= row.allocated * 0.8,
+    residualCertificates: audited ? row.residual : null,
     domainWarning: domains >= domainLimit * 0.8, requestWarning: requests >= requestLimit * 0.8 }
 }
 
@@ -77,8 +85,9 @@ async function dailyRequests(api, account, now) {
 
 // Read only the publisher's catalog. Never give the publisher access to the
 // resource IDs or credentials that authorize removal of an edge binding.
-function eligible(root, row, now, deletedSite) {
-  if (!deletedSite && now - row.touched < hour) return false
+function eligible(root, row, now) {
+  // A new deployment can reuse the binding before its catalog write commits.
+  if (now - row.touched < day) return false
   const [repo, key] = row.owner.split('/')
   // The filesystem pointer is authoritative during an interrupted promotion.
   if (stat(join(root, 'state/public', repo, key, 'current'))) return false
@@ -93,12 +102,14 @@ function eligible(root, row, now, deletedSite) {
       ? db.prepare('SELECT record,pending FROM manual_sites WHERE slug=?').get(key)
       : db.prepare("SELECT record FROM preview_records WHERE repository_id=? AND pr=? AND entry=''").get(repo, key)
     if (data?.pending) return false
-    if (!data) return !deletedSite && now - row.touched >= day
+    if (!data) return true
     const record = JSON.parse(data.record)
     if ((manual ? record.host : record.previewHost) !== row.host) return false
-    if (deletedSite) return manual && record.deletedAt && record.release === deletedSite.release
-    return Boolean(record.deletedAt || (record.unpublishedAt &&
-      (record.unpublishedReason || Date.parse(record.expiresAt) <= now)))
+    if (record.deletedAt) return Date.parse(record.deletedAt) <= now - day
+    if (!record.unpublishedAt || manual) return false
+    const offline = Date.parse(record.unpublishedAt)
+    const since = record.unpublishedReason ? offline : Math.max(offline, Date.parse(record.expiresAt))
+    return since <= now - day
   } finally { db.close() }
 }
 
@@ -106,7 +117,7 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
   const { zone, account, service, domain } = cfg
   if (!id.test(zone) || !id.test(account) || !label.test(service || '')) throw new Error('Workers 域名配置无效。')
   const key = scope(cfg)
-  const certificates = cfg.certificateRequest && workerCertificates(cfg, cfg.certificateRequest, clock)
+  const certificates = cfg.certificateRequest && workerCertificates(zone, cfg.certificateRequest)
   const endpoint = `accounts/${account}/workers/domains`
   const list = async () => {
     const result = await api(endpoint + '?zone_id=' + zone)
@@ -120,7 +131,7 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
     ON CONFLICT(scope) DO UPDATE SET domains=excluded.domains, checked=excluded.checked
   `).run(key, count, clock()))
 
-  async function ensureDomain(host, owner, { recycle = false } = {}) {
+  async function ensureDomain(host, owner) {
     const [address, group, ...rest] = hostname(host).split('.')
     const direct = host === address + '.' + domain
     const manualOwner = 'manual/' + (direct ? address : group + '.' + address)
@@ -139,25 +150,15 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
       const current = all.find(item => item.hostname === host)
       if (row && (row.owner !== owner || row.scope !== key)) throw new Error('该域名已由其他站点占用。')
       if (current && !own(current, row)) throw new Error('已有域名不属于本服务，未修改。')
-      if (recycle && current) throw new Error('旧域名尚未回收，请等待自动重试后再创建。')
       if (!current) {
         if (all.length >= domainLimit) throw new Error('Workers 域名额度已满，无法新建站点。')
         const dns = await api(`zones/${zone}/dns_records?name=${encodeURIComponent(host)}`)
         if (!Array.isArray(dns) || dns.length) throw new Error('已有同名 DNS，未覆盖。')
-        // Fail closed for cleanup without making uploads depend on SSL permissions.
-        const vacant = certificates && await certificates.vacant(host).catch(() => false)
         const item = await api(endpoint, { zone_id: zone, hostname: host, service, environment: 'production' }, 'PUT')
         if (typeof item?.id !== 'string' || !bindingId.test(item.id) || !own(item, { resource: item.id, host, scope: key })) throw new Error('无法核实 Workers 绑定。')
         ledger(root, db => db.prepare(`INSERT INTO bindings VALUES (?,?,?,?,?)
           ON CONFLICT(host) DO UPDATE SET resource=excluded.resource,touched=excluded.touched`).run(host, key, item.id, owner, clock()))
         ledger(root, db => db.prepare('DELETE FROM worker_certificates WHERE host=?').run(host))
-        if (vacant) {
-          const issued = item.cert_id ? item : await api(endpoint + '/' + item.id).catch(() => null)
-          if (own(issued, { resource: item.id, host, scope: key }) && issued.cert_id) {
-            ledger(root, db => db.prepare('INSERT INTO worker_certificates VALUES (?,?,?,?,?,NULL,NULL)')
-              .run(key, host, owner, item.id, issued.cert_id))
-          }
-        }
         saveCount(all.length + 1)
       } else {
         ledger(root, db => db.prepare('UPDATE bindings SET touched=? WHERE host=?').run(clock(), host))
@@ -181,27 +182,38 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
   async function refreshUsage() {
     const sampled = clock()
     const requests = await dailyRequests(api, account, sampled).catch(() => null)
-    return serialized(account, async () => {
+    const all = await serialized(account, async () => {
       const all = await list()
       ledger(root, db => db.prepare('INSERT OR REPLACE INTO usage VALUES (?,?,?,?,?)')
         .run(key, all.length, requests, clock(), sampled))
       return all
     })
+    if (certificates) {
+      // A missing SSL permission must never block domain reconciliation.
+      const report = await inspectCertificates(all).catch(() => null)
+      ledger(root, db => db.prepare('INSERT OR REPLACE INTO certificate_usage VALUES (?,?,?,?,?)')
+        .run(key, report?.quota.used ?? null, report?.quota.allocated ?? null,
+          report?.candidates.length ?? null, clock()))
+    }
+    return all
   }
 
   // Recheck the release and binding inside the same queue as new registrations.
-  async function reclaim(row, deletedSite) {
+  async function reclaim(row) {
     return serialized(account, async () => {
       const current = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(row.host))
       if (current?.resource !== row.resource || current.scope !== key || !bindingId.test(current.resource)) return false
-      if (!eligible(root, current, clock(), deletedSite)) return false
+      if (!eligible(root, current, clock())) return false
       const path = endpoint + '/' + current.resource
       const live = await api(path)
-      if (!own(live, current) || !eligible(root, current, clock(), deletedSite)) return false
+      if (!own(live, current) || !eligible(root, current, clock())) return false
       await api(path, undefined, 'DELETE')
       ledger(root, db => {
-        db.prepare(`UPDATE worker_certificates SET released=? WHERE scope=? AND host=?
-          AND resource=? AND cert=? AND released IS NULL`).run(clock(), key, row.host, row.resource, live.cert_id ?? null)
+        if (certificates && live.cert_id) {
+          db.prepare(`INSERT OR REPLACE INTO worker_certificates
+            (scope,host,owner,resource,cert,released) VALUES (?,?,?,?,?,?)`)
+            .run(key, row.host, row.owner, row.resource, live.cert_id, clock())
+        }
         db.prepare('DELETE FROM bindings WHERE host=? AND resource=?').run(row.host, row.resource)
         db.prepare('UPDATE usage SET domains=max(0,domains-1) WHERE scope=?').run(key)
       })
@@ -209,57 +221,16 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
     })
   }
 
-  async function releaseManual(site) {
-    const row = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(site.host))
-    if (!row || row.owner !== 'manual/' + site.slug || !site.release || !site.deletedAt) return false
-    return reclaim(row, site)
+  function inspectCertificates(domains) {
+    const released = ledger(root, db => db.prepare(
+      'SELECT host,cert FROM worker_certificates WHERE scope=? AND released IS NOT NULL'
+    ).all(key))
+    return certificates.report(domains, released)
   }
 
-  async function sweepCertificates(report) {
-    if (!certificates) return
-    const due = ledger(root, db => db.prepare(`SELECT * FROM worker_certificates
-      WHERE scope=? AND released<=? ORDER BY checked, released LIMIT ?`).all(key, clock() - day, report ? -1 : 10))
-    for (const row of due) {
-      await serialized(account, async () => {
-        const { host, cert } = row
-        if (!report) ledger(root, db => db.prepare('UPDATE worker_certificates SET checked=? WHERE scope=? AND host=? AND resource=?')
-          .run(clock(), key, host, row.resource))
-        const inUse = name => !name || name !== name.toLowerCase() || name.endsWith('.') ||
-          name === host || name.endsWith('.' + host)
-        const reserved = () => ledger(root, db =>
-          !db.prepare('SELECT 1 FROM worker_certificates WHERE scope=? AND host=? AND resource=? AND released=?')
-            .get(key, host, row.resource, row.released) ||
-          db.prepare('SELECT host FROM bindings').all().some(b => inUse(b.host)))
-        if (reserved() || !eligible(root, { ...row, touched: row.released }, clock())) return
-        const pack = await certificates.candidate(host, cert)
-        if (!pack) return
-        const records = await api('zones/' + zone + '/dns_records?per_page=500')
-        if (!Array.isArray(records) || records.some(r => !r.name || inUse(r.name) ||
-          (r.name.startsWith('*.') && host.endsWith(r.name.slice(1))))) return
-        const current = await list()
-        if (current.some(b => inUse(b.hostname) || usesCertificate(pack, b.cert_id))) return
-        if (reserved() || !eligible(root, { ...row, touched: row.released }, clock())) return
-        if (report) return report.push(host)
-        if (cfg.deleteCertificates !== true) {
-          console.info('证书回收演练，未删除：%s', host)
-          return
-        }
-        if (await certificates.remove(pack, host, cert)) {
-          ledger(root, db => db.prepare('DELETE FROM worker_certificates WHERE scope=? AND host=? AND resource=?')
-            .run(key, host, row.resource))
-          console.info('已回收独立预览证书：%s', host)
-        }
-      })
-    }
-  }
-
-  // Operator-initiated audit must never call reconcile(), which detaches domains.
   async function auditCertificates() {
-    if (!certificates || cfg.deleteCertificates !== false) throw new Error('请在 audit 模式下执行。')
-    const report = await certificates.report(await list())
-    const candidates = []
-    await sweepCertificates(candidates)
-    return { ...report, candidates }
+    if (!certificates) throw new Error('请在 audit 模式下执行。')
+    return inspectCertificates(await list())
   }
 
   async function reconcile() {
@@ -270,8 +241,7 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
       if (!own(all.find(item => item.hostname === row.host), row)) continue
       try { await reclaim(row) } catch { failed++ }
     }
-    await sweepCertificates()
     if (failed) throw new Error(`${failed} 个 Workers 绑定无法确认或回收，将在下次同步时重试。`)
   }
-  return { ensureDomain, ready, reconcile, refreshUsage, releaseManual, auditCertificates }
+  return { ensureDomain, ready, reconcile, refreshUsage, auditCertificates }
 }

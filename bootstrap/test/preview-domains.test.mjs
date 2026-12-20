@@ -177,16 +177,20 @@ test('scheduled cleanup respects offline sites, deleted sites, PR expiry, and ch
   await ensureDomain(host, '42/4')
   await ensureDomain(manual, 'manual/demos.web')
   f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({
-    previewHost: host, expiresAt: new Date(f.now + 2 * hour).toISOString(), unpublishedAt: 'closed',
+    previewHost: host, expiresAt: new Date(f.now + 2 * hour).toISOString(), unpublishedAt: new Date(f.now).toISOString(),
   }))
-  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({host:manual, unpublishedAt:'paused'}))
+  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({host:manual, unpublishedAt:new Date(f.now).toISOString()}))
   f.now += hour
   await reconcile()
   assert.equal(f.writes.length, 2)
-  f.now += hour
+  f.now += 25 * hour - 1
+  await reconcile()
+  assert.equal(f.writes.length, 2)
+  f.now++
   await reconcile()
   assert.equal(f.writes.at(-1), 'DELETE ' + host)
-  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({host:manual, deletedAt:'deleted'}))
+  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({host:manual, deletedAt:new Date(f.now).toISOString()}))
+  f.now += 24 * hour
   f.domains[0].service = 'other'
   await reconcile()
   assert.equal(f.writes.length, 3)
@@ -299,141 +303,104 @@ test('private socket routes verified PRs and one-time manual grants to the same 
   assert.equal(await call('/ready', { ...probe, 'X-Prbeacon-Owner': '42/4' }), 202)
 })
 
-test('manual reuse requires confirmed removal and vacant DNS, stale deletions cannot remove a new release', async t => {
-  const f = fixture(t)
-  const owner = 'manual/demos.web'
-  const site = { host: manual, slug: 'demos.web', release: 'old', deletedAt: 'deleted' }
-  const { ensureDomain, releaseManual } = f.manager
-  await ensureDomain(host, '42/4')
-  await ensureDomain(manual, owner)
-  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify(site))
-  f.failDelete = manual
-  await assert.rejects(releaseManual(site))
-  await assert.rejects(ensureDomain(manual, owner, { recycle: true }), /尚未回收/)
-  f.failDelete = null
-  assert.equal(await releaseManual(site), true)
-  f.dns.push({ type: 'A' })
-  await assert.rejects(ensureDomain(manual, owner, { recycle: true }), /同名/)
-  f.dns = []
-  await ensureDomain(manual, owner, { recycle: true })
-  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({ host: manual, release: 'new' }))
-  assert.equal(await releaseManual(site), false)
-  assert.deepEqual(f.domains.map(d => d.hostname), [host, manual])
-})
-
-function certificateFixture(t, auto = true) {
-  const endpoint = 'zones/' + cfg.zone + '/ssl/certificate_packs'
-  const removed = []
-  const pack = { type: 'advanced', status: 'active', id: '1'.repeat(32),
-    hosts: [cfg.domain, manual, '*.' + manual] }
-  const leaf = { id: '2'.repeat(32), zone_id: cfg.zone, status: 'active', hosts: pack.hosts }
-  pack.certificates = [leaf]
-  const packs = [{ type: 'universal', status: 'active', id: '3'.repeat(32), hosts: [cfg.domain],
-    certificates: [{ ...leaf, id: '4'.repeat(32), hosts: [cfg.domain], expires_on: '2027-01-01' }] }]
-  const certificateRequest = async (path, method) => {
-    if (f.denied) throw new Error('403')
-    if (path === endpoint + '/quota' && !method) return { advanced: { allocated: 100, used: 2 } }
-    if (path === endpoint + '?status=all&deploy=production&per_page=50&page=1' && !method) return packs
-    assert.equal(path, endpoint + '/' + pack.id)
-    if (method === 'DELETE') {
-      if (f.throttled) throw new Error('429')
-      removed.push(path)
+for (const kind of ['manual', 'pr', 'revoked']) {
+  test(kind + ' waits a full day from deletion or forced unpublish across restarts', async t => {
+    const f = fixture(t)
+    const name = kind === 'manual' ? manual : host
+    await f.manager.ensureDomain(name, kind === 'manual' ? 'manual/demos.web' : '42/4')
+    f.now += 48 * hour
+    const deletedAt = new Date(f.now).toISOString()
+    if (kind === 'manual') {
+      f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({ host: manual, deletedAt }))
+    } else {
+      const record = kind === 'pr' ? { deletedAt } : { unpublishedAt: deletedAt, unpublishedReason: 'revoked' }
+      f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({ previewHost: host, ...record }))
     }
-    return f.changed || pack
-  }
-  const f = fixture(t, { certificateRequest, deleteCertificates: auto })
-  f.cert = '22222222-2222-2222-2222-222222222222'
-  const site = { host: manual, slug: 'demos.web', release: 'old', deletedAt: 'deleted' }
-  f.bind = async () => {
-    await f.manager.ensureDomain(manual, 'manual/demos.web')
-    if (!packs.includes(pack)) packs.push(pack)
-    f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify(site))
-  }
-  f.release = () => f.manager.releaseManual(site)
-  return Object.assign(f, { removed, packs, pack, endpoint })
-}
-
-test('only a newly tracked isolated Worker pack is removed, 24 hours after successful detach across restart', async t => {
-  const f = certificateFixture(t)
-  await f.bind()
-  f.failDelete = manual
-  await assert.rejects(f.release())
-  f.now += 25 * hour
-  f.failDelete = null
-  assert.equal(await f.release(), true)
-  f.now += 24 * hour - 1
-  await f.manager.reconcile()
-  assert.deepEqual(f.removed, [])
-  f.now++
-  await f.restart().reconcile()
-  await f.restart().reconcile()
-  assert.deepEqual(f.removed, [f.endpoint + '/' + f.pack.id])
-})
-
-for (const reason of ['audit', 'prior', 'missing permission', 'rebound', 'shared SAN', 'universal missing',
-  'child DNS', 'parent wildcard', 'other Worker', 'changed ID', 'rotated', 'pending job', 'ambiguous']) {
-  test('preserve certificates: ' + reason, async t => {
-    const f = certificateFixture(t, reason !== 'audit')
-    if (reason === 'prior') f.packs.push(f.pack)
-    if (reason === 'missing permission') f.denied = true
-    await f.bind()
-    if (reason === 'changed ID') f.domains[0].cert_id = '5'.repeat(32)
-    assert.equal(await f.release(), true)
-    if (reason === 'rebound') await f.manager.ensureDomain(manual, 'manual/demos.web', { recycle: true })
-    if (reason === 'shared SAN') f.pack.hosts.push('other.example.test')
-    if (reason === 'universal missing') f.packs.shift()
-    if (reason === 'child DNS') f.dns.push({ name: 'nested.' + manual })
-    if (reason === 'parent wildcard') f.dns.push({ name: '*.demos.example.test' })
-    if (reason === 'other Worker') f.domains.push({ hostname: host, zone_id: cfg.zone, cert_id: f.pack.id })
-    if (reason === 'rotated') f.changed = { ...f.pack, id: '6'.repeat(32) }
-    if (reason === 'ambiguous') f.packs.push({ ...f.pack, id: '7'.repeat(32) })
-    f.now += 24 * hour
-    if (reason === 'pending job') {
-      f.db.exec('CREATE TABLE deployment_jobs (host TEXT,phase TEXT,created INTEGER)')
-      f.db.prepare("INSERT INTO deployment_jobs VALUES (?,'waiting',?)").run(manual, f.now / 1000)
-    }
-    await f.manager.reconcile()
-    assert.deepEqual(f.removed, [])
+    f.now += 24 * hour - 1
+    await f.restart().reconcile()
+    assert.deepEqual(f.writes, ['PUT ' + name])
+    f.now++
+    await f.restart().reconcile()
+    assert.deepEqual(f.writes, ['PUT ' + name, 'DELETE ' + name])
   })
 }
 
-test('PR expiry uses the same grace period, provider errors defer deletion and unrelated sites survive', async t => {
-  const f = certificateFixture(t)
-  f.pack.hosts.splice(0, 3, host)
-  await f.manager.ensureDomain(host, '42/4')
-  f.packs.push(f.pack)
-  f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({
-    previewHost: host, unpublishedAt: 'expired', unpublishedReason: 'expired',
-  }))
-  f.cert = '9'.repeat(32)
-  await f.manager.ensureDomain(manual, 'manual/demos.web')
-  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({ host: manual }))
-  f.now += 2 * hour
-  await f.manager.reconcile()
-  assert.deepEqual(f.writes, ['PUT ' + host, 'PUT ' + manual, 'DELETE ' + host])
-  f.now += 24 * hour
-  f.throttled = true
-  await assert.rejects(f.manager.reconcile(), /429/)
-  assert.deepEqual(f.removed, [])
-  f.throttled = false
+test('redeploy during grace reuses both owned addresses and protects pending promotion', async t => {
+  const f = fixture(t)
+  const bind = async () => {
+    await f.manager.ensureDomain(manual, 'manual/demos.web')
+    await f.manager.ensureDomain(host, '42/4')
+  }
+  await bind()
+  const deletedAt = new Date(f.now).toISOString()
+  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({ host: manual, deletedAt }))
+  f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({ previewHost: host, deletedAt }))
+  f.now += 23 * hour
+  await assert.rejects(f.manager.ensureDomain(host, '44/4'), /占用/)
+  await bind()
   f.now += hour
   await f.restart().reconcile()
-  assert.deepEqual(f.removed, [f.endpoint + '/' + f.pack.id])
-  assert.deepEqual(f.domains.map(d => d.hostname), [manual])
+  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({ host: manual, release: 'new' }))
+  f.db.prepare('UPDATE preview_records SET record=?').run(JSON.stringify({ previewHost: host, release: 'new' }))
+  f.now += 48 * hour
+  await f.restart().reconcile()
+  assert.deepEqual(f.writes, ['PUT ' + manual, 'PUT ' + host])
 })
 
-test('read-only inventory joins Worker cert UUIDs, keeps untracked packs and cannot detach domains', async t => {
-  const f = certificateFixture(t, false)
-  await f.bind()
+test('pending jobs defer reclamation, failed detach retries and conflicting DNS prevents recreation', async t => {
+  const f = fixture(t)
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  f.now += 24 * hour
+  f.db.exec('CREATE TABLE deployment_jobs (host TEXT,phase TEXT,created INTEGER)')
+  f.db.prepare("INSERT INTO deployment_jobs VALUES (?,'waiting',?)").run(manual, f.now / 1000)
+  await f.manager.reconcile()
+  assert.equal(f.domains.length, 1)
+  f.db.exec('DELETE FROM deployment_jobs')
+  f.failDelete = manual
+  await assert.rejects(f.manager.reconcile(), /重试/)
+  f.failDelete = null
+  f.now += hour
+  await f.restart().reconcile()
+  f.dns.push({ type: 'A' })
+  await assert.rejects(f.manager.ensureDomain(manual, 'manual/demos.web'), /同名/)
+  f.dns = []
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  assert.deepEqual(f.writes, ['PUT ' + manual, 'DELETE ' + manual, 'PUT ' + manual])
+})
+
+test('SSL monitoring is read only, flags residual packs and never blocks publishing or detach', async t => {
+  const endpoint = 'zones/' + cfg.zone + '/ssl/certificate_packs'
+  const pack = { type: 'advanced', status: 'active', id: '1'.repeat(32),
+    hosts: [cfg.domain, manual, '*.' + manual], certificates: [{ id: '2'.repeat(32) }] }
+  const calls = []
+  const f = fixture(t, { certificateRequest: async (path, method) => {
+    calls.push([path, method])
+    if (f.denied) throw new Error('403')
+    if (path === endpoint + '/quota') return { advanced: { allocated: 100, used: 80 } }
+    return [pack]
+  } })
+  f.cert = '22222222-2222-2222-2222-222222222222'
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  assert.equal(calls.length, 0)
   f.now += 25 * hour
   const audit = await f.manager.auditCertificates()
-  assert.deepEqual(audit.quota, { allocated: 100, used: 2 })
-  assert.deepEqual(audit.packs[1].workers, [{ host: manual, service: cfg.service }])
+  assert.deepEqual(audit.packs[0].workers, [{ host: manual, service: cfg.service }])
   assert.deepEqual(audit.candidates, [])
   assert.deepEqual(f.writes, ['PUT ' + manual])
-  await f.release()
-  f.now += 24 * hour
+  f.denied = true
+  await f.manager.reconcile()
+  assert.equal(f.status().certificateUsed, null)
+  assert.equal(f.domains.length, 0)
+  f.denied = false
+  await f.restart().refreshUsage()
+  assert.equal(f.status().certificateWarning, true)
+  assert.equal(f.status().residualCertificates, 1)
   assert.deepEqual((await f.manager.auditCertificates()).candidates, [manual])
-  assert.deepEqual(f.removed, [])
-  await assert.rejects(certificateFixture(t).manager.auditCertificates(), /audit/)
+  f.now += 25 * hour
+  await f.restart().reconcile()
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  await f.manager.refreshUsage()
+  assert.equal(f.status().residualCertificates, 0)
+  assert.ok(calls.every(([path, method]) => !method && [endpoint + '/quota',
+    endpoint + '?status=all&deploy=production&per_page=50&page=1'].includes(path)))
 })

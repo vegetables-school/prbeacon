@@ -95,24 +95,19 @@ node bootstrap/bin/prbeacon.mjs init
 
 **设置 → Cloudflare 预览域名** 显示区域绑定数和账户当天 Workers 请求估计值。按 100 个域名、每日 100,000 次请求预警，达到任一上限的 80% 即提示。请求量来自账户分析，按 UTC 统计，可能有延迟，静态资源也可能计入。缺少数据时显示未知。域名满额时仍允许更新已绑定的站点。请求额度耗尽可能影响全部预览。
 
-管理服务启动及每小时核对一次。在 `.local/worker-domains.sqlite` 记录本服务创建的资源 ID 和归属，随私有配置备份。回收前核对部署目录、发布目录下的 SQLite 记录和远端绑定。普通下线保留域名。删除、到期下线或失去资格下线后，最近一次绑定检查至少已过一小时才回收。未发布成功且没有部署记录的绑定等待 24 小时。默认只解除本服务拥有的 Custom Domain，保留证书、独立 DNS 和本地历史。无法核实时保留并重试。原有 30 天产物清理与 PR 关闭 7 天后下线策略不变。
+管理服务启动及每小时核对一次。在 `.local/worker-domains.sqlite` 记录本服务创建的资源 ID 和归属，随私有配置备份。回收前核对部署目录、发布目录下的 SQLite 记录和远端绑定。普通下线保留域名。删除预览后立即移除产物并保留删除记录。删除、到期下线或失去资格下线满 24 小时后，系统在下一次检查时解绑本服务拥有的 Custom Domain。期间同一 PR 或同一手动站点重新部署可复用原绑定。未发布成功的预留地址从最后一次申请起保留 24 小时。有待处理部署、归属不明或解绑失败时保留并重试。独立 DNS 和共享 Tunnel 不受影响。原有 30 天产物清理与 PR 关闭 7 天后下线策略不变。
 
-**Workers 证书回收（可选，默认关闭）**
+**Workers 证书只读监测（可选）**
 
-[Cloudflare 解绑域名后可能保留高级证书](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#certificates)。域名额度和[证书包配额](https://developers.cloudflare.com/api/ssl/certificate-packs/quota/methods/get/)分开计算。功能仅用于 PRBeacon 独占的预览区域，禁止与其他业务共用证书或并行管理同一域名。
+[Cloudflare 解绑后可能保留高级证书](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#certificates)。PRBeacon 只解绑域名，不删除证书。域名额度和[证书包配额](https://developers.cloudflare.com/api/ssl/certificate-packs/quota/methods/get/)分开计算。
 
-1. 在管理服务私有环境中设置 `PRBEACON_CERTIFICATE_CLEANUP=audit`。将独立令牌以单行纯文本保存在服务目录 `.local/worker-certificates.token`，仅服务用户可读，权限 0600。限定到该区域的 SSL and Certificates Read。演练只对证书接口执行 GET，正常域名发布、解绑仍按原流程运行。未配置或无法核实时保留证书。
-2. 仅跟踪启用后新建、此前无同名证书、绑定时与解绑时证书标识一致的域名。成功解绑满 24 小时后，每小时最多复核 10 个。查看管理服务日志中的「证书回收演练」。未登记的历史证书不补删，重新绑定会取消旧任务。
-3. 仅在完成真实只读核对后才可考虑切换为 `delete` 并给独立令牌配置目标区域的 SSL and Certificates Write。该权限可删除区域内其他证书。需要暂停时移除模式配置并重启后台。不会购买 ACM 或申请额外证书。
+在管理服务私有环境中设置 `PRBEACON_CERTIFICATE_CLEANUP=audit`，将目标区域仅有 SSL and Certificates Read 权限的令牌以单行纯文本保存在 `.local/worker-certificates.token`，权限 0600。旧的 `delete` 模式已移除，升级时请改为 `audit` 并撤销证书写权限。设置页每小时同步，可手动刷新。高级证书用量达到配额的 80% 时预警。无法读取时显示未知，不阻塞部署或解绑。
 
-在已加载后台环境变量的服务目录执行以下命令，可单独核对区域配额、证书包、Worker 归属和已满足宽限期的回收候选。该命令仅允许在 `audit` 模式运行，不会调用域名解绑流程。未匹配到 Worker 的证书不代表可以删除。
+在已加载后台环境变量的服务目录执行以下命令，可单独核对区域配额、证书包、Worker 归属和解绑后仍匹配原证书 ID 的待核对地址。该命令仅允许在 `audit` 模式运行，不会调用域名解绑流程。未匹配到 Worker 的证书不代表可以删除。
 
 ```sh
 node --input-type=module -e 'import { previewDomains } from "./bootstrap/bin/cloudflare-domains.mjs"; console.log(JSON.stringify(await previewDomains(process.cwd()).auditCertificates(), null, 2))'
 ```
-
-只处理目标主机的独占高级证书包。若同时包含区域根域名及目标主机下的通配符，还需确认有效 Universal SSL 覆盖根域名，且无子域、相关 DNS 或其他 Worker 引用。存在共享主机、重新部署、待发布任务、证书变更、清单不完整或接口故障时保留证书。Cloudflare 不提供跨服务的原子检查和删除，请勿在外部同时修改该区域。
-
 
 ## 管理员手动部署独立站点
 
@@ -131,7 +126,7 @@ node --input-type=module -e 'import { previewDomains } from "./bootstrap/bin/clo
 
 ZIP 根目录须有非空 `index.html`。后台只接受已登录、同源、长度明确的 ZIP 请求，身份由验证过的 Access 配置提供。上传以流传入现有发布容器，通过与 OIDC 上传相同的 ZIP 解包器校验，不在宿主机解包或执行上传的代码。限制为 ZIP 100 MiB、解压 300 MiB、5,000 项，拒绝目录穿越、隐藏路径、重复路径、符号链接及特殊文件。每个手动站点复用仓库存储配额（默认 5 GiB），同时计入全局容量及磁盘预留。所有手动站点共用一份管理员每日上传额度，额度沿用「每个 GitHub 所属方每日上传上限」，计数独立于 GitHub，默认 100 次。公开页面复用现有每日 IP / 每小时站点限流，JS、CSS 等静态资源不计页面访问额度。
 
-站点管理支持「更新 ZIP」「下线」「重新开启」「删除」。更新沿用原地址，失败保留上一版，过期或并发操作基于部署版本核对。删除清除所有版本，主列表隐藏，删除记录保留原地址、发布者、ZIP SHA-256、部署时间和删除时间。手动删除时仅尝试解绑本站的 Workers 自定义域名，失败由每小时的回收任务重试。重新创建前会核对旧绑定和同名 DNS。共享通配域名无需解绑。复用地址后旧链接会打开新内容，请仅在相同信任范围内复用。成功部署的产物 30 天到期，由现有每日清理任务清理；访问、下线和重新开启不会延长期限。来源统一标记为「管理员手动部署」，后台操作进入现有审计日志。
+站点管理支持「更新 ZIP」「下线」「重新开启」「删除」。更新沿用原地址，失败保留上一版，过期或并发操作基于部署版本核对。删除清除所有版本，主列表隐藏，删除记录保留原地址、发布者、ZIP SHA-256、部署时间和删除时间。删除后的 24 小时内可复用本站的 Workers 绑定。解绑后重新创建时会检查同名 DNS 冲突。共享通配域名无需解绑。复用地址后旧链接会打开新内容，请仅在相同信任范围内复用。成功部署的产物 30 天到期，由现有每日清理任务清理；访问、下线和重新开启不会延长期限。来源统一标记为「管理员手动部署」，后台操作进入现有审计日志。
 
 手动站点元数据存放于现有 `metadata.sqlite` 的独立 `manual_sites` / `manual_deletions` 表，产物位于 `state/public/manual/[分组.]<地址标识>/`，不写入 GitHub PR 记录、不冒用 OIDC 构建证明。新接口仅位于 SSH 后台，公网 CI 上传路由不增加手动上传入口。分组查询与创建使用已登录同源的 `/api/manual-domains`。查询使用 `GET /api/manual-sites`（删除历史为 `?view=deleted`）；管理使用同源、已登录的 `POST /api/manual-sites/manage`。网页预览执行的 JavaScript 仍应视为不可信内容。
 

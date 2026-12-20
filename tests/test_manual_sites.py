@@ -95,11 +95,11 @@ class ManualSitesTests(unittest.TestCase):
             bind.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'TLS pending'):
                 update(archive({'index.html': 'update'}))
-            bind.assert_called_once_with(ticket, recycle=False)
+            bind.assert_called_once_with(ticket)
         self.assertEqual(manual.list_sites(self.published)[0]['release'], first['release'])
         with patch.object(manual, 'ensure_manual_domain') as bind:
             new = update(archive({'index.html': 'update'}))
-            bind.assert_called_once_with(ticket, recycle=False)
+            bind.assert_called_once_with(ticket)
         self.assertEqual(first['url'], new['url'])
 
     def test_fixed_address_update_and_oidc_namespace_isolation(self):

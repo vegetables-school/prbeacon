@@ -162,10 +162,9 @@ async function manage() {
   uploading.value = true
   error.value = ''
   try {
-    const result = await api('/api/manual-sites/manage', { slug: action.row.slug, expected: action.row.release, operation: action.operation })
+    await api('/api/manual-sites/manage', { slug: action.row.slug, expected: action.row.release, operation: action.operation })
     confirm.value = null
-    const deleted = result.domainReleased === false ? '产物已删除，域名尚未确认解绑。系统每小时重试。'
-      : result.domainReleased ? '已删除产物并解绑域名。DNS 更新后可复用原地址。' : '站点产物已删除，记录已保留。'
+    const deleted = mode.value === 'workers' ? '产物已删除，原地址保留 24 小时，可重新部署。' : '站点产物已删除，记录已保留。'
     MessagePlugin.success({ unpublish: '站点已下线，产物仍保留。', reopen: '站点已重新开启，原地址已恢复。', delete: deleted }[action.operation])
     refreshList()
   } catch (reason) { failure(reason) }
@@ -217,7 +216,7 @@ onMounted(refreshList)
           <small>根目录需包含 index.html。最大 100 MiB，解压后最多 300 MiB、5,000 项。</small>
         </div>
         <p v-if="mode === 'workers' && !selected" class="muted">首次部署会配置 DNS 和证书。验证未完成时，可使用相同地址重试。</p>
-        <p class="muted">产物发布满 30 天自动清理。删除记录会保留，地址回收后可重新创建。</p>
+        <p class="muted">产物发布满 30 天自动清理。删除记录会保留，可用原地址重新创建。</p>
       </div>
     </t-dialog>
     <t-card title="站点管理" :bordered="false" class="table-card">
@@ -283,7 +282,7 @@ onMounted(refreshList)
     </t-dialog>
     <t-dialog :visible="Boolean(confirm)" :header="confirm?.operation === 'delete' ? '删除站点产物' : '确认站点操作'" :confirm-btn="{ loading: uploading, theme: confirm?.operation === 'delete' ? 'danger' : 'primary' }" :close-on-overlay-click="!uploading" :cancel-btn="{ disabled: uploading }" @confirm="manage" @close="!uploading && (confirm = null)">
       <p>{{ confirm?.row.host }}</p><p>{{ confirm?.operation === 'delete' ? '站点将立即下线，所有部署产物永久删除。删除记录保留。复用地址后，旧链接将指向新内容。' : confirm?.operation === 'unpublish' ? '公网将不能访问此站点，产物保留至原到期时间。' : '使用保留的产物恢复原地址，不延长到期时间。' }}</p>
-      <p v-if="confirm?.operation === 'delete' && mode === 'workers'">系统将尝试解绑本站域名，失败后每小时重试。解绑并确认 DNS 无冲突后可重新创建。共享证书、Tunnel 和独立 DNS 记录不受影响。</p>
+      <p v-if="confirm?.operation === 'delete' && mode === 'workers'">原地址保留 24 小时，期间重新部署可复用绑定。若未重新部署，系统将在满 24 小时后的首次例行检查中尝试解绑。</p>
     </t-dialog>
   </section>
 </template>
