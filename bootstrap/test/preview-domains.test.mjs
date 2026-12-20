@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { domainManager, usageStatus, workerSettings } from '../bin/preview-domains.mjs'
 import { createManualDomain, listManualDomains, grantManualDomain, serveRepositoryDomains } from '../bin/cloudflare-domains.mjs'
+import { formatCertificateQuota } from '../admin-ui/src/format.js'
 import worker from '../workers/preview.ts'
 
 const cfg = { account: 'a'.repeat(32), zone: 'b'.repeat(32), service: 'preview', domain: 'example.test' }
@@ -366,6 +367,18 @@ test('pending jobs defer reclamation, failed detach retries and conflicting DNS 
   f.dns = []
   await f.manager.ensureDomain(manual, 'manual/demos.web')
   assert.deepEqual(f.writes, ['PUT ' + manual, 'DELETE ' + manual, 'PUT ' + manual])
+})
+
+test('certificate quota distinguishes a missing allocation from unreadable usage', async t => {
+  const f = fixture(t, { certificateRequest: async path =>
+    path.endsWith('/quota') ? { advanced: { used: 7, allocated: 0 } } : [] })
+  await f.manager.refreshUsage()
+  const status = f.status()
+  assert.equal(status.certificateWarning, false)
+  assert.equal(formatCertificateQuota(status.certificateUsed, status.certificateLimit), '已使用 7 张 · 配额未提供')
+  assert.equal(formatCertificateQuota(0, 0), '已使用 0 张 · 配额未提供')
+  assert.equal(formatCertificateQuota(null, null), '未知')
+  assert.equal(formatCertificateQuota(80, 100), '80 / 100')
 })
 
 test('SSL monitoring is read only, flags residual packs and never blocks publishing or detach', async t => {

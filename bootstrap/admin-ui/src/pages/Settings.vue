@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Checkbox as TCheckbox, Form as TForm, FormItem as TFormItem, InputNumber as TInputNumber, MessagePlugin, TagInput as TTagInput, Textarea as TTextarea } from 'tdesign-vue-next'
 import { api, runJob } from '../api'
-import { formatTime } from '../format'
+import { formatCertificateQuota, formatTime } from '../format'
 
 
 const emit = defineEmits(['unauthorized'])
@@ -376,7 +376,7 @@ onMounted(load)
           <div class="settings-actions">
             <t-tag :theme="workers.domainWarning ? 'warning' : 'default'">区域域名 {{ workers.domains ?? '未知' }} / {{ workers.domainLimit }}</t-tag>
             <t-tag :theme="workers.requestWarning ? 'warning' : 'default'">账户今日请求 {{ workers.requests ?? '未知' }} / {{ workers.requestLimit }}</t-tag>
-            <t-tag :theme="workers.certificateWarning ? 'warning' : 'default'">高级证书 {{ workers.certificateUsed == null ? '未知' : workers.certificateUsed + ' / ' + workers.certificateLimit }}</t-tag>
+            <t-tag :theme="workers.certificateWarning ? 'warning' : 'default'">高级证书 {{ formatCertificateQuota(workers.certificateUsed, workers.certificateLimit) }}</t-tag>
             <t-button variant="outline" size="small" :loading="busy === 'worker-usage'" :disabled="Boolean(busy) || !config.cloudflare.enabled" @click="refreshUsage">刷新用量</t-button>
             <span class="muted">每小时同步 · 请求量按 UTC 日估算</span>
           </div>
