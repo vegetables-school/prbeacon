@@ -224,7 +224,8 @@ onUnmounted(() => { disposed = true; clearInterval(statusTimer) })
         <t-card title="当前运行">
           <template v-if="info.current">
             <t-tag>{{ info.current.tag.startsWith('test-pr-') ? '测试版' : info.current.tag.startsWith('preview-') ? '预览版' : info.current.tag }}</t-tag>
-            <p><code class="commit">{{ info.current.sha }}</code></p>
+            <p>管理后台 <code class="commit">{{ info.current.sha }}</code></p>
+            <p v-if="info.stack" class="muted">上传与预览服务沿用 <code>{{ info.stack.sha.slice(0, 12) }}</code>，本次仅更新后台。</p>
           </template>
           <p v-else class="muted">当前安装包没有版本标识。</p>
           <t-alert v-if="installing || info.status" :theme="installing ? 'info' : info.status.phase === 'error' ? 'error' : info.status.phase === 'deferred' ? 'warning' : 'success'"

@@ -297,7 +297,7 @@ test('signed admin-only release keeps live stack pinned through rollback and lat
   const input = join(root, 'input')
   const paths = ['compose.yaml', 'compose.release.yaml', 'Caddyfile', 'Caddyfile.routes', 'Dockerfile',
     '.dockerignore', 'requirements.txt', 'preview/publish.py', 'bootstrap/bin/prbeacon.mjs',
-    'bootstrap/admin-ui/dist/index.html', 'prbeacon-version.json']
+    'bootstrap/admin-ui/dist/index.html', 'bootstrap/bin/deployment.mjs', 'prbeacon-version.json']
   for (const dir of ['preview', 'bootstrap/bin', 'bootstrap/admin-ui/dist']) mkdirSync(join(old, dir), { recursive: true })
   for (const path of paths) writeFileSync(join(old, path), 'fixture')
   writeFileSync(join(old, 'prbeacon-version.json'), JSON.stringify({ ...oldVersion, publisherUpdateProtocol: 1 }))
@@ -339,6 +339,15 @@ test('signed admin-only release keeps live stack pinned through rollback and lat
   await activateRelease(root, stable, async () => {}, options)
   assert.deepEqual(activeVersion(root).current.stack, oldVersion)
   assert.equal(serviceInvocation(root, root, ['ps']).env.PREVIEW_PUBLISHER_IMAGE, imageName(oldVersion.tag))
+  // A one-time supervisor migration can leave the original public stack
+  // pinned while its admin already supports the new deployment options.
+  writeFileSync(join(old, 'bootstrap/bin/deployment.mjs'), 'previous supervisor')
+  paths.push('bootstrap/bin/auto-updates.mjs')
+  writeFileSync(join(input, 'bootstrap/bin/auto-updates.mjs'), 'admin scheduler')
+  assert.deepEqual(await stage(preview), { adminOnly: true })
+  writeFileSync(join(input, 'bootstrap/bin/deployment.mjs'), 'changed compose arguments')
+  await assert.rejects(stage(preview), /full switch requested/)
+  writeFileSync(join(input, 'bootstrap/bin/deployment.mjs'), 'fixture')
   writeFileSync(join(input, 'preview/publish.py'), 'changed runtime')
   await assert.rejects(stage(preview), /full switch requested/)
   assert.equal(requests.at(-1), 'image')

@@ -287,7 +287,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       if (url.pathname === '/api/updates/status') return json(200, { status: updateResult(), scheduler: canInstall(), automatic: automatic.status(), current: version })
       if (url.pathname === '/api/updates') {
         return json(200, {
-          current: version, configured: Boolean(updates), repository: source?.repository ?? null,
+          current: version, stack: activeVersion(directory)?.current?.stack ?? null, configured: Boolean(updates), repository: source?.repository ?? null,
           ghcrCredentialsConfigured: Boolean(source?.ghcr?.managed || (source?.ghcr?.username && source.ghcr.tokenFile)),
           canConfigureGhcr: Boolean(source),
           canInstall: canInstall(), status: updateResult(), canSchedule: canSchedule(), automatic: automatic.status(),

@@ -109,7 +109,7 @@ async function verifyReleaseSignature(source, candidate, path, keyFile) {
 
 // Compare the verified bundle with the installed release, never a PR title
 // or a remote changed-files list. Unknown runtime files require a full switch.
-function runtimeFiles(dir) {
+function runtimeFiles(dir, host = dir) {
   const hash = createHash('sha256')
   const files = readdirSync(dir, { recursive: true }).sort()
   for (const required of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile',
@@ -117,12 +117,15 @@ function runtimeFiles(dir) {
     if (!files.includes(required)) throw new Error('缺少运行文件。')
   }
   for (const path of files) {
-    const file = join(dir, path)
+    // Deployment options come from the active admin, even if Compose still
+    // points at an older release. Compare the host script with that admin.
+    const file = join(path === 'bootstrap/bin/deployment.mjs' ? host : dir, path)
     const info = stat(file)
     if (info?.isDirectory()) continue
     if (!info?.isFile()) throw new Error('版本目录包含非普通文件。')
-    if (path === 'prbeacon-version.json' || path === 'README.md' ||
+    if (path === 'prbeacon-version.json' || path === 'README.md' || path === 'bootstrap/README.md' ||
         path.startsWith('bootstrap/admin-ui/dist/') || path.startsWith('docs/') ||
+        ['bootstrap/bin/admin-service.mjs', 'bootstrap/bin/auto-updates.mjs', 'bootstrap/bin/update-install.mjs'].includes(path) ||
         /^bootstrap\/bin\/admin(?:-(?:access|access-login|audit|metrics|previews|visits))?\.mjs$/.test(path)) continue
     hash.update(JSON.stringify([path, info.mode & 0o111, info.size]))
     hash.update(readFileSync(file))
@@ -134,7 +137,7 @@ function sameRuntime(root, before, code) {
   if (!before?.current) return false
   try {
     const installed = codeDirectory(root, before.current.stack ?? before.current)
-    return runtimeFiles(installed) === runtimeFiles(code)
+    return runtimeFiles(installed, codeDirectory(root, before.current)) === runtimeFiles(code)
   } catch { return false }
 }
 
