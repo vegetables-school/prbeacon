@@ -14,7 +14,7 @@ set -- compose.yaml compose.release.yaml Caddyfile Caddyfile.routes Dockerfile .
   LICENSE NOTICE README.md .env.example docs/tencent-sandbox.md docs/rootless-acceptance.md \
   preview/publish.py preview/manual.py preview/jobs.py preview/catalog.py preview/oidc.py preview/protocol.py preview/storage.py preview/rate_limits.py preview/limits.json \
   bootstrap/bin/admin.mjs bootstrap/bin/admin-audit.mjs bootstrap/bin/admin-access.mjs bootstrap/bin/admin-access-login.mjs bootstrap/bin/admin-previews.mjs bootstrap/bin/admin-manual-sites.mjs bootstrap/admin-ui/dist \
-  bootstrap/bin/admin-metrics.mjs bootstrap/bin/admin-visits.mjs bootstrap/bin/cloudflare-domains.mjs bootstrap/bin/preview-domains.mjs bootstrap/workers/preview.ts bootstrap/workers/wrangler.toml \
+  bootstrap/bin/admin-metrics.mjs bootstrap/bin/admin-visits.mjs bootstrap/bin/cloudflare-domains.mjs bootstrap/bin/preview-domains.mjs bootstrap/bin/worker-certificates.mjs bootstrap/workers/preview.ts bootstrap/workers/wrangler.toml \
   bootstrap/bin/admin-worker.mjs bootstrap/bin/rate-policy.mjs bootstrap/bin/config.mjs bootstrap/bin/repositories.mjs \
   bootstrap/bin/admin-service.mjs bootstrap/bin/releases.mjs bootstrap/bin/registry-preview.mjs bootstrap/bin/update-install.mjs \
   bootstrap/bin/deployment.mjs bootstrap/bin/proxy-trust.mjs bootstrap/bin/tls-health.mjs bootstrap/bin/sync-certificate.mjs bootstrap/bin/managed-dns.mjs bootstrap/bin/prbeacon.mjs bootstrap/bin/pr-preview.mjs \

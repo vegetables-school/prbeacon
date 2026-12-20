@@ -95,7 +95,24 @@ node bootstrap/bin/prbeacon.mjs init
 
 **设置 → Cloudflare 预览域名** 显示区域绑定数和账户当天 Workers 请求估计值。按 100 个域名、每日 100,000 次请求预警，达到任一上限的 80% 即提示。请求量来自账户分析，按 UTC 统计，可能有延迟，静态资源也可能计入。缺少数据时显示未知。域名满额时仍允许更新已绑定的站点。请求额度耗尽可能影响全部预览。
 
-管理服务启动及每小时核对一次。在 `.local/worker-domains.sqlite` 记录本服务创建的资源 ID 和归属，随私有配置备份。回收前核对部署目录、发布目录下的 SQLite 记录和远端绑定。普通下线保留域名。删除、到期下线或失去资格下线后，最近一次绑定检查至少已过一小时才回收。未发布成功且没有部署记录的绑定等待 24 小时。回收只解除本服务拥有的 Custom Domain，不删除共享证书、独立 DNS 或本地历史。无法核实时保留并重试。原有 30 天产物清理与 PR 关闭 7 天后下线策略不变。
+管理服务启动及每小时核对一次。在 `.local/worker-domains.sqlite` 记录本服务创建的资源 ID 和归属，随私有配置备份。回收前核对部署目录、发布目录下的 SQLite 记录和远端绑定。普通下线保留域名。删除、到期下线或失去资格下线后，最近一次绑定检查至少已过一小时才回收。未发布成功且没有部署记录的绑定等待 24 小时。默认只解除本服务拥有的 Custom Domain，保留证书、独立 DNS 和本地历史。无法核实时保留并重试。原有 30 天产物清理与 PR 关闭 7 天后下线策略不变。
+
+**Workers 证书回收（可选，默认关闭）**
+
+[Cloudflare 解绑域名后可能保留高级证书](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#certificates)。域名额度和[证书包配额](https://developers.cloudflare.com/api/ssl/certificate-packs/quota/methods/get/)分开计算。功能仅用于 PRBeacon 独占的预览区域，禁止与其他业务共用证书或并行管理同一域名。
+
+1. 在管理服务私有环境中设置 `PRBEACON_CERTIFICATE_CLEANUP=audit`。将独立令牌以单行纯文本保存在服务目录 `.local/worker-certificates.token`，仅服务用户可读，权限 0600。限定到该区域的 SSL and Certificates Read。演练只对证书接口执行 GET，正常域名发布、解绑仍按原流程运行。未配置或无法核实时保留证书。
+2. 仅跟踪启用后新建、此前无同名证书、绑定时与解绑时证书标识一致的域名。成功解绑满 24 小时后，每小时最多复核 10 个。查看管理服务日志中的「证书回收演练」。未登记的历史证书不补删，重新绑定会取消旧任务。
+3. 仅在完成真实只读核对后才可考虑切换为 `delete` 并给独立令牌配置目标区域的 SSL and Certificates Write。该权限可删除区域内其他证书。需要暂停时移除模式配置并重启后台。不会购买 ACM 或申请额外证书。
+
+在已加载后台环境变量的服务目录执行以下命令，可单独核对区域配额、证书包、Worker 归属和已满足宽限期的回收候选。该命令仅允许在 `audit` 模式运行，不会调用域名解绑流程。未匹配到 Worker 的证书不代表可以删除。
+
+```sh
+node --input-type=module -e 'import { previewDomains } from "./bootstrap/bin/cloudflare-domains.mjs"; console.log(JSON.stringify(await previewDomains(process.cwd()).auditCertificates(), null, 2))'
+```
+
+只处理目标主机的独占高级证书包。若同时包含区域根域名及目标主机下的通配符，还需确认有效 Universal SSL 覆盖根域名，且无子域、相关 DNS 或其他 Worker 引用。存在共享主机、重新部署、待发布任务、证书变更、清单不完整或接口故障时保留证书。Cloudflare 不提供跨服务的原子检查和删除，请勿在外部同时修改该区域。
+
 
 ## 管理员手动部署独立站点
 

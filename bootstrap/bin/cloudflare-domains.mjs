@@ -133,7 +133,17 @@ export function previewDomains(root) {
   if (!token || saved.root !== manualDomainRoot(root) || !zoneId.test(saved.zoneId || '')) {
     throw new Error('请先保存当前预览根域名的 Cloudflare 配置。')
   }
-  return domainManager(root, { ...settings, zone: saved.zoneId, domain: saved.root },
+  const mode = process.env.PRBEACON_CERTIFICATE_CLEANUP
+  const certificateRequest = ['audit', 'delete'].includes(mode) ? (path, method = 'GET') => {
+    const file = join(root, '.local', 'worker-certificates.token')
+    const info = stat(file)
+    if (!info?.isFile() || (info.mode & 0o077)) throw new Error('证书凭据不可用。')
+    const credential = readFileSync(file, 'utf8').trim()
+    if (!tokenPattern.test(credential) || (method !== 'GET' && mode !== 'delete')) throw new Error('禁止证书操作。')
+    return cloudflareRequest(credential, path, undefined, method)
+  } : null
+  return domainManager(root, { ...settings, zone: saved.zoneId, domain: saved.root, certificateRequest,
+    deleteCertificates: mode === 'delete' },
     (path, body, method) => cloudflareRequest(token, path, body, method))
 }
 
@@ -206,7 +216,9 @@ async function cloudflareRequest(token, path, body, method = body ? 'POST' : 'GE
   if (method === 'DELETE' && response.status === 204) return
   const { success, result, result_info: info, data, errors } = await response.json()
   if (path === 'graphql') return response.ok && !errors?.length ? data : null
-  if (info?.total_count > result?.length && path.includes('/workers/domains')) throw new Error('Workers 域名列表不完整，已停止操作。')
+  if (Array.isArray(result) && !/[?&]page=/.test(path) && (info?.total_count > result.length || info?.total_pages > 1)) {
+    throw new Error('Cloudflare 列表不完整，已停止操作。')
+  }
   if (!response.ok || !success) throw new Error(`Cloudflare API 请求失败（HTTP ${response.status}）`)
   return result
 }

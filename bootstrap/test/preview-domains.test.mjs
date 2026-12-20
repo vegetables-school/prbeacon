@@ -14,7 +14,7 @@ const manual = 'web.demos.example.test'
 const hour = 3600_000
 const env = { ROOT_DOMAIN: cfg.domain, ORIGIN_SECRET: 'f'.repeat(64) }
 
-function fixture(t) {
+function fixture(t, options = {}) {
   const root = mkdtempSync('/tmp/pb-domains-')
   const path = join(root, 'state/public/.preview-catalog')
   mkdirSync(path, { recursive: true })
@@ -30,10 +30,11 @@ function fixture(t) {
       if (state.requests === null) throw new Error('missing analytics permission')
       return { viewer: { accounts: [{ workersInvocationsAdaptive: [{ sum: { requests: state.requests } }] }] } }
     }
-    if (path.startsWith('zones/' + cfg.zone + '/dns_records?name=')) return state.dns
+    if (path.startsWith('zones/' + cfg.zone + '/dns_records?')) return state.dns
     if (path === endpoint + '?zone_id=' + cfg.zone) return state.domains.slice()
     if (method === 'PUT' && path === endpoint) {
       const entry = { ...body, id: (++sequence).toString(16).padStart(state.idLength ?? 32, '0') }
+      if (state.cert) entry.cert_id = state.cert
       state.domains.push(entry)
       state.writes.push('PUT ' + body.hostname)
       return entry
@@ -53,7 +54,8 @@ function fixture(t) {
     return new Response(null, { status: state.ready ? 204 : 503,
       headers: { 'cf-ray': 'test', 'x-prbeacon-worker': new URL(url).hostname } })
   }
-  state.manager = domainManager(root, cfg, api, { request, wait: async () => {}, clock: () => state.now })
+  state.restart = () => domainManager(root, { ...cfg, ...options }, api, { request, clock: () => state.now })
+  state.manager = state.restart()
   state.status = () => usageStatus(root, cfg, state.now)
   return state
 }
@@ -317,4 +319,121 @@ test('manual reuse requires confirmed removal and vacant DNS, stale deletions ca
   f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({ host: manual, release: 'new' }))
   assert.equal(await releaseManual(site), false)
   assert.deepEqual(f.domains.map(d => d.hostname), [host, manual])
+})
+
+function certificateFixture(t, auto = true) {
+  const endpoint = 'zones/' + cfg.zone + '/ssl/certificate_packs'
+  const removed = []
+  const pack = { type: 'advanced', status: 'active', id: '1'.repeat(32),
+    hosts: [cfg.domain, manual, '*.' + manual] }
+  const leaf = { id: '2'.repeat(32), zone_id: cfg.zone, status: 'active', hosts: pack.hosts }
+  pack.certificates = [leaf]
+  const packs = [{ type: 'universal', status: 'active', id: '3'.repeat(32), hosts: [cfg.domain],
+    certificates: [{ ...leaf, id: '4'.repeat(32), hosts: [cfg.domain], expires_on: '2027-01-01' }] }]
+  const certificateRequest = async (path, method) => {
+    if (f.denied) throw new Error('403')
+    if (path === endpoint + '/quota' && !method) return { advanced: { allocated: 100, used: 2 } }
+    if (path === endpoint + '?status=all&deploy=production&per_page=50&page=1' && !method) return packs
+    assert.equal(path, endpoint + '/' + pack.id)
+    if (method === 'DELETE') {
+      if (f.throttled) throw new Error('429')
+      removed.push(path)
+    }
+    return f.changed || pack
+  }
+  const f = fixture(t, { certificateRequest, deleteCertificates: auto })
+  f.cert = '22222222-2222-2222-2222-222222222222'
+  const site = { host: manual, slug: 'demos.web', release: 'old', deletedAt: 'deleted' }
+  f.bind = async () => {
+    await f.manager.ensureDomain(manual, 'manual/demos.web')
+    if (!packs.includes(pack)) packs.push(pack)
+    f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify(site))
+  }
+  f.release = () => f.manager.releaseManual(site)
+  return Object.assign(f, { removed, packs, pack, endpoint })
+}
+
+test('only a newly tracked isolated Worker pack is removed, 24 hours after successful detach across restart', async t => {
+  const f = certificateFixture(t)
+  await f.bind()
+  f.failDelete = manual
+  await assert.rejects(f.release())
+  f.now += 25 * hour
+  f.failDelete = null
+  assert.equal(await f.release(), true)
+  f.now += 24 * hour - 1
+  await f.manager.reconcile()
+  assert.deepEqual(f.removed, [])
+  f.now++
+  await f.restart().reconcile()
+  await f.restart().reconcile()
+  assert.deepEqual(f.removed, [f.endpoint + '/' + f.pack.id])
+})
+
+for (const reason of ['audit', 'prior', 'missing permission', 'rebound', 'shared SAN', 'universal missing',
+  'child DNS', 'parent wildcard', 'other Worker', 'changed ID', 'rotated', 'pending job', 'ambiguous']) {
+  test('preserve certificates: ' + reason, async t => {
+    const f = certificateFixture(t, reason !== 'audit')
+    if (reason === 'prior') f.packs.push(f.pack)
+    if (reason === 'missing permission') f.denied = true
+    await f.bind()
+    if (reason === 'changed ID') f.domains[0].cert_id = '5'.repeat(32)
+    assert.equal(await f.release(), true)
+    if (reason === 'rebound') await f.manager.ensureDomain(manual, 'manual/demos.web', { recycle: true })
+    if (reason === 'shared SAN') f.pack.hosts.push('other.example.test')
+    if (reason === 'universal missing') f.packs.shift()
+    if (reason === 'child DNS') f.dns.push({ name: 'nested.' + manual })
+    if (reason === 'parent wildcard') f.dns.push({ name: '*.demos.example.test' })
+    if (reason === 'other Worker') f.domains.push({ hostname: host, zone_id: cfg.zone, cert_id: f.pack.id })
+    if (reason === 'rotated') f.changed = { ...f.pack, id: '6'.repeat(32) }
+    if (reason === 'ambiguous') f.packs.push({ ...f.pack, id: '7'.repeat(32) })
+    f.now += 24 * hour
+    if (reason === 'pending job') {
+      f.db.exec('CREATE TABLE deployment_jobs (host TEXT,phase TEXT,created INTEGER)')
+      f.db.prepare("INSERT INTO deployment_jobs VALUES (?,'waiting',?)").run(manual, f.now / 1000)
+    }
+    await f.manager.reconcile()
+    assert.deepEqual(f.removed, [])
+  })
+}
+
+test('PR expiry uses the same grace period, provider errors defer deletion and unrelated sites survive', async t => {
+  const f = certificateFixture(t)
+  f.pack.hosts.splice(0, 3, host)
+  await f.manager.ensureDomain(host, '42/4')
+  f.packs.push(f.pack)
+  f.db.prepare("INSERT INTO preview_records VALUES ('42','4','',?)").run(JSON.stringify({
+    previewHost: host, unpublishedAt: 'expired', unpublishedReason: 'expired',
+  }))
+  f.cert = '9'.repeat(32)
+  await f.manager.ensureDomain(manual, 'manual/demos.web')
+  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify({ host: manual }))
+  f.now += 2 * hour
+  await f.manager.reconcile()
+  assert.deepEqual(f.writes, ['PUT ' + host, 'PUT ' + manual, 'DELETE ' + host])
+  f.now += 24 * hour
+  f.throttled = true
+  await assert.rejects(f.manager.reconcile(), /429/)
+  assert.deepEqual(f.removed, [])
+  f.throttled = false
+  f.now += hour
+  await f.restart().reconcile()
+  assert.deepEqual(f.removed, [f.endpoint + '/' + f.pack.id])
+  assert.deepEqual(f.domains.map(d => d.hostname), [manual])
+})
+
+test('read-only inventory joins Worker cert UUIDs, keeps untracked packs and cannot detach domains', async t => {
+  const f = certificateFixture(t, false)
+  await f.bind()
+  f.now += 25 * hour
+  const audit = await f.manager.auditCertificates()
+  assert.deepEqual(audit.quota, { allocated: 100, used: 2 })
+  assert.deepEqual(audit.packs[1].workers, [{ host: manual, service: cfg.service }])
+  assert.deepEqual(audit.candidates, [])
+  assert.deepEqual(f.writes, ['PUT ' + manual])
+  await f.release()
+  f.now += 24 * hour
+  assert.deepEqual((await f.manager.auditCertificates()).candidates, [manual])
+  assert.deepEqual(f.removed, [])
+  await assert.rejects(certificateFixture(t).manager.auditCertificates(), /audit/)
 })
