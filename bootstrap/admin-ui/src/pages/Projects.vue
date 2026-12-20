@@ -7,6 +7,7 @@ import { formatBytes, formatTime } from '../format'
 import PreviewTable from './PreviewTable.vue'
 
 const emit = defineEmits(['unauthorized'])
+const queue = ref(null)
 const projects = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -55,10 +56,10 @@ onMounted(refresh)
 
 <template>
   <section>
-    <DeploymentQueue kind="pr" @completed="refresh" @unauthorized="emit('unauthorized')" />
+    <DeploymentQueue ref="queue" kind="pr" @completed="refresh" @unauthorized="emit('unauthorized')" />
     <div class="page-heading">
       <div><h1>项目管理</h1><p>按仓库查看预览状态和最近活动。</p></div>
-      <t-button variant="outline" :loading="loading" @click="refresh">刷新项目</t-button>
+      <t-button variant="outline" :loading="loading" @click="refresh(); queue.load()">刷新项目</t-button>
     </div>
     <t-alert v-if="error" theme="error" :message="error" />
     <t-card title="仓库" :bordered="false" class="table-card">

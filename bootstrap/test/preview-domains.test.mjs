@@ -296,3 +296,25 @@ test('private socket routes verified PRs and one-time manual grants to the same 
   assert.equal(await call('/ready', probe), 204)
   assert.equal(await call('/ready', { ...probe, 'X-Prbeacon-Owner': '42/4' }), 202)
 })
+
+test('manual reuse requires confirmed removal and vacant DNS, stale deletions cannot remove a new release', async t => {
+  const f = fixture(t)
+  const owner = 'manual/demos.web'
+  const site = { host: manual, slug: 'demos.web', release: 'old', deletedAt: 'deleted' }
+  const { ensureDomain, releaseManual } = f.manager
+  await ensureDomain(host, '42/4')
+  await ensureDomain(manual, owner)
+  f.db.prepare("INSERT INTO manual_sites VALUES ('demos.web',?,NULL)").run(JSON.stringify(site))
+  f.failDelete = manual
+  await assert.rejects(releaseManual(site))
+  await assert.rejects(ensureDomain(manual, owner, { recycle: true }), /尚未回收/)
+  f.failDelete = null
+  assert.equal(await releaseManual(site), true)
+  f.dns.push({ type: 'A' })
+  await assert.rejects(ensureDomain(manual, owner, { recycle: true }), /同名/)
+  f.dns = []
+  await ensureDomain(manual, owner, { recycle: true })
+  f.db.prepare('UPDATE manual_sites SET record=?').run(JSON.stringify({ host: manual, release: 'new' }))
+  assert.equal(await releaseManual(site), false)
+  assert.deepEqual(f.domains.map(d => d.hostname), [host, manual])
+})

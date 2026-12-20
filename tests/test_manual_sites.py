@@ -95,11 +95,11 @@ class ManualSitesTests(unittest.TestCase):
             bind.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'TLS pending'):
                 update(archive({'index.html': 'update'}))
-            bind.assert_called_once_with(ticket)
+            bind.assert_called_once_with(ticket, recycle=False)
         self.assertEqual(manual.list_sites(self.published)[0]['release'], first['release'])
         with patch.object(manual, 'ensure_manual_domain') as bind:
             new = update(archive({'index.html': 'update'}))
-            bind.assert_called_once_with(ticket)
+            bind.assert_called_once_with(ticket, recycle=False)
         self.assertEqual(first['url'], new['url'])
 
     def test_fixed_address_update_and_oidc_namespace_isolation(self):
@@ -189,7 +189,7 @@ class ManualSitesTests(unittest.TestCase):
             self.deploy()
         self.assertEqual(manual.list_sites(self.published), [])
 
-    def test_close_reopen_delete_history_and_reserved_names(self):
+    def test_close_reopen_delete_history_and_reuse(self):
         first = self.deploy()
         offline = manual.manage(self.incoming, self.published, 'team.demo', 'unpublish', first['release'], 'admin@example.test')
         self.assertEqual(offline['status'], 'offline')
@@ -202,8 +202,15 @@ class ManualSitesTests(unittest.TestCase):
         self.assertEqual(manual.list_sites(self.published), [])
         self.assertEqual(manual.list_sites(self.published, True)[0]['digest'], first['digest'])
         self.assertIn('deletedAt', deleted)
+        second = self.deploy()
+        self.assertEqual(first['host'], second['host'])
+        self.assertNotEqual(first['release'], second['release'])
         with self.assertRaises(ValueError):
-            self.deploy()
+            manual.manage(self.incoming, self.published, 'team.demo', 'delete', first['release'], 'admin@example.test')
+        manual.manage(self.incoming, self.published, 'team.demo', 'delete', second['release'], 'admin@example.test')
+        history = manual.list_sites(self.published, True)
+        self.assertEqual([x['release'] for x in history], [second['release'], first['release']])
+        self.assertNotEqual(history[0]['deletionId'], history[1]['deletionId'])
         with self.assertRaises(ValueError):
             manual.manage(self.incoming, self.published, 'team.demo', 'reopen', first['release'], 'admin@example.test')
 

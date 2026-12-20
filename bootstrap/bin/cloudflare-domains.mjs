@@ -146,7 +146,7 @@ export function grantManualDomain(root, slug, domain) {
   const host = [...slug.split('.').reverse(), domain].join('.')
   const ticket = randomUUID()
   const grant = { ticket, root, cancel: () => manualGrants.delete(ticket),
-    bind: () => manager.ensureDomain(host, 'manual/' + slug) }
+    bind: recycle => manager.ensureDomain(host, 'manual/' + slug, { recycle }) }
   manualGrants.set(ticket, grant)
   return grant
 }
@@ -430,7 +430,7 @@ export function serveRepositoryDomains(root, email) {
       if (!grant || grant.root !== root) return response.writeHead(403).end()
       grant.cancel()
       try {
-        response.writeHead(await grant.bind() ? 204 : 202).end()
+        response.writeHead(await grant.bind(request.headers['x-prbeacon-recycle'] === '1') ? 204 : 202).end()
       } catch (error) {
         grant.error = error
         response.writeHead(503).end()

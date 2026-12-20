@@ -73,8 +73,8 @@ async function dailyRequests(api, account, now) {
 
 // Read only the publisher's catalog. Never give the publisher access to the
 // resource IDs or credentials that authorize removal of an edge binding.
-function eligible(root, row, now) {
-  if (now - row.touched < hour) return false
+function eligible(root, row, now, deletedSite) {
+  if (!deletedSite && now - row.touched < hour) return false
   const [repo, key] = row.owner.split('/')
   // The filesystem pointer is authoritative during an interrupted promotion.
   if (stat(join(root, 'state/public', repo, key, 'current'))) return false
@@ -89,9 +89,10 @@ function eligible(root, row, now) {
       ? db.prepare('SELECT record,pending FROM manual_sites WHERE slug=?').get(key)
       : db.prepare("SELECT record FROM preview_records WHERE repository_id=? AND pr=? AND entry=''").get(repo, key)
     if (data?.pending) return false
-    if (!data) return now - row.touched >= day
+    if (!data) return !deletedSite && now - row.touched >= day
     const record = JSON.parse(data.record)
     if ((manual ? record.host : record.previewHost) !== row.host) return false
+    if (deletedSite) return manual && record.deletedAt && record.release === deletedSite.release
     return Boolean(record.deletedAt || (record.unpublishedAt &&
       (record.unpublishedReason || Date.parse(record.expiresAt) <= now)))
   } finally { db.close() }
@@ -114,7 +115,7 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
     ON CONFLICT(scope) DO UPDATE SET domains=excluded.domains, checked=excluded.checked
   `).run(key, count, clock()))
 
-  async function ensureDomain(host, owner) {
+  async function ensureDomain(host, owner, { recycle = false } = {}) {
     const [address, group, ...rest] = hostname(host).split('.')
     const direct = host === address + '.' + domain
     const manualOwner = 'manual/' + (direct ? address : group + '.' + address)
@@ -133,6 +134,7 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
       const current = all.find(item => item.hostname === host)
       if (row && (row.owner !== owner || row.scope !== key)) throw new Error('该域名已由其他站点占用。')
       if (current && !own(current, row)) throw new Error('已有域名不属于本服务，未修改。')
+      if (recycle && current) throw new Error('旧域名尚未回收，请等待自动重试后再创建。')
       if (!current) {
         if (all.length >= domainLimit) throw new Error('Workers 域名额度已满，无法新建站点。')
         const dns = await api(`zones/${zone}/dns_records?name=${encodeURIComponent(host)}`)
@@ -172,29 +174,39 @@ export function domainManager(root, cfg, api, { request = fetch, clock = Date.no
     })
   }
 
+  // Recheck the release and binding inside the same queue as new registrations.
+  async function reclaim(row, deletedSite) {
+    return serialized(account, async () => {
+      const current = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(row.host))
+      if (current?.resource !== row.resource || current.scope !== key || !bindingId.test(current.resource)) return false
+      if (!eligible(root, current, clock(), deletedSite)) return false
+      const path = endpoint + '/' + current.resource
+      const live = await api(path)
+      if (!own(live, current) || !eligible(root, current, clock(), deletedSite)) return false
+      await api(path, undefined, 'DELETE')
+      ledger(root, db => {
+        db.prepare('DELETE FROM bindings WHERE host=? AND resource=?').run(row.host, row.resource)
+        db.prepare('UPDATE usage SET domains=max(0,domains-1) WHERE scope=?').run(key)
+      })
+      return true
+    })
+  }
+
+  async function releaseManual(site) {
+    const row = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(site.host))
+    if (!row || row.owner !== 'manual/' + site.slug || !site.release || !site.deletedAt) return false
+    return reclaim(row, site)
+  }
+
   async function reconcile() {
     const all = await refreshUsage()
     const rows = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE scope=?').all(key))
     let failed = 0
     for (const row of rows) {
-      if (!bindingId.test(row.resource) || !own(all.find(item => item.hostname === row.host), row)) continue
-      try {
-        // Yield the queue between deletions. A concurrent publish refreshes
-        // touched and must invalidate the snapshot before any remote delete.
-        await serialized(account, async () => {
-          const current = ledger(root, db => db.prepare('SELECT * FROM bindings WHERE host=?').get(row.host))
-          if (current?.resource !== row.resource || !eligible(root, current, clock())) return
-          const live = await api(endpoint + '/' + row.resource)
-          if (!own(live, current) || !eligible(root, current, clock())) return
-          await api(endpoint + '/' + row.resource, undefined, 'DELETE')
-          ledger(root, db => {
-            db.prepare('DELETE FROM bindings WHERE host=? AND resource=?').run(row.host, row.resource)
-            db.prepare('UPDATE usage SET domains=max(0,domains-1) WHERE scope=?').run(key)
-          })
-        })
-      } catch { failed++ }
+      if (!own(all.find(item => item.hostname === row.host), row)) continue
+      try { await reclaim(row) } catch { failed++ }
     }
     if (failed) throw new Error(`${failed} 个 Workers 绑定无法确认或回收，将在下次同步时重试。`)
   }
-  return { ensureDomain, ready, reconcile, refreshUsage }
+  return { ensureDomain, ready, reconcile, refreshUsage, releaseManual }
 }

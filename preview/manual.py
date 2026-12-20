@@ -85,9 +85,9 @@ def present(root, record):
 def list_sites(root, deleted=False):
     with repository_lock(root / "manual"), closing(database(root)) as db:
         if deleted:
-            return [{**json.loads(row[0]), "source": "admin-manual", "status": "deleted", "bytes": 0,
+            return [{"deletionId": row[1], **json.loads(row[0]), "source": "admin-manual", "status": "deleted", "bytes": 0,
                      "url": "https://" + json.loads(row[0])["host"] + "/"}
-                    for row in db.execute("SELECT record FROM manual_deletions ORDER BY id DESC LIMIT 1000")]
+                    for row in db.execute("SELECT record,id FROM manual_deletions ORDER BY id DESC LIMIT 1000")]
         records = [record_at(db, root, row[0]) for row in db.execute("SELECT slug FROM manual_sites ORDER BY slug").fetchall()]
         return [present(root, record) for record in records if record and record.get("release") and not record.get("deletedAt")]
 
@@ -98,13 +98,13 @@ def domain_name(value):
     return value
 
 
-def ensure_manual_domain(ticket):
+def ensure_manual_domain(ticket, *, recycle=False):
     socket = os.environ.get("PREVIEW_DOMAIN_SOCKET")
     if not socket or not re.fullmatch(r"[a-f0-9-]{36}", ticket):
         raise ValueError("域名配置服务不可用。")
     with closing(DomainConnection(socket)) as conn:
         try:
-            conn.request("POST", "/manual/" + ticket)
+            conn.request("POST", "/manual/" + ticket, headers={"X-Prbeacon-Recycle": "1"} if recycle else {})
             status = conn.getresponse().status
             if status == 202:
                 return False
@@ -143,6 +143,12 @@ def deploy(incoming, root, slug, actor, stream, expected, *, create=False, domai
     root.mkdir(parents=True, exist_ok=True)
     with repository_lock(root / "manual"), closing(database(root)) as db:
         previous = record_at(db, root, slug)
+        recycle = bool(create and previous and previous.get("deletedAt"))
+        if recycle:
+            # Keep the tombstone until promotion. History lives in manual_deletions.
+            if previous["host"] != ".".join([*reversed(slug.split(".")), domain]):
+                raise ValueError("原站点根域名已变更，请使用新的地址标识。")
+            previous = None
         if (create and previous is not None) or (not create and (previous is None or previous.get("deletedAt"))):
             raise ValueError("站点名已被占用，或站点不存在。请刷新列表。")
         if (previous or {}).get("release", "") != expected:
@@ -192,7 +198,7 @@ def deploy(incoming, root, slug, actor, stream, expected, *, create=False, domai
                 site = Path(staging) / "site"
                 site.mkdir()
                 extract(archive, site)
-                ready = not ticket or ensure_manual_domain(ticket)
+                ready = not ticket or ensure_manual_domain(ticket, recycle=recycle)
                 digest = checksum.hexdigest()
                 if ready and previous and previous.get("digest") == digest and (path / "current").is_symlink():
                     jobs.cancel(path)

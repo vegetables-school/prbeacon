@@ -7,7 +7,18 @@ import { formatBytes, formatTime } from '../format'
 
 const queue = ref(null)
 const emit = defineEmits(['unauthorized'])
-const rows = ref([])
+const sites = ref([])
+const page = ref(1)
+const focusedHost = ref('')
+const rows = computed(() => {
+  if (view.value === 'deleted') return sites.value
+  const byHost = new Map(sites.value.map(row => [row.host, row]))
+  for (const task of queue.value?.rows ?? []) {
+    byHost.set(task.host, { slug: task.target.slice(7), host: task.host, ...byHost.get(task.host), task })
+  }
+  const priority = row => row.host === focusedHost.value ? 2 : row.task ? 1 : 0
+  return [...byHost.values()].sort((a, b) => priority(b) - priority(a))
+})
 const loading = ref(false)
 const uploading = ref(false)
 const error = ref('')
@@ -26,7 +37,6 @@ const domainError = ref('')
 const selected = ref(null)
 const file = ref(null)
 const fileInput = ref(null)
-const result = ref(null)
 const baseDomain = ref('')
 const confirm = ref(null)
 const columns = [
@@ -71,15 +81,21 @@ function failure(reason) {
   if (reason.status === 401) emit('unauthorized')
   else error.value = reason.message
 }
+function refreshList() {
+  page.value = 1
+  queue.value?.load()
+  refresh()
+}
+
 async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const [sites, config] = await Promise.allSettled([
+    const [response, config] = await Promise.allSettled([
       api('/api/manual-sites?view=' + view.value), api('/api/manual-domains'),
     ])
-    rows.value = sites.status === 'fulfilled' ? sites.value : []
-    if (sites.status === 'rejected') failure(sites.reason)
+    sites.value = response.status === 'fulfilled' ? response.value : []
+    if (response.status === 'rejected') failure(response.reason)
     baseDomain.value = config.value?.rootDomain ?? ''
     mode.value = config.value?.mode ?? 'disabled'
     domains.value = config.value?.domains ?? []
@@ -97,7 +113,6 @@ function edit(row = null) {
   group.value = row ? (row.slug.includes('.') ? row.slug.split('.')[0] : '@') : selectedDomain.value?.label ?? domains.value[0]?.label ?? ''
   file.value = null
   if (fileInput.value) fileInput.value.value = ''
-  result.value = null
 }
 function choose(event) {
   const chosen = event.target.files?.[0]
@@ -113,21 +128,24 @@ async function upload() {
   if (!valid.value) return
   uploading.value = true
   error.value = ''
-  result.value = null
   const query = new URLSearchParams({ slug: siteKey.value,
     expected: selected.value?.release ?? '', create: selected.value ? '0' : '1' })
   try {
-    result.value = await api('/api/manual-sites/deploy?' + query, undefined, {
+    const result = await api('/api/manual-sites/deploy?' + query, undefined, {
       method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file.value,
     })
     editor.value = false
     file.value = null
     if (fileInput.value) fileInput.value.value = ''
-    if (result.value.phase === 'waiting') {
-      const pending = result.value
-      result.value = null
-      queue.value.track(pending)
-      MessagePlugin.info('ZIP 已保存，正在等待 HTTPS 生效。可离开页面，服务会自动发布。')
+    const fromDeleted = view.value === 'deleted'
+    if (fromDeleted) sites.value = []
+    view.value = 'current'
+    page.value = 1
+    focusedHost.value = result.host
+    if (result.phase === 'waiting') {
+      queue.value.track({ ...result, target: 'manual/' + siteKey.value, created: Date.now() / 1000 })
+      if (fromDeleted) refresh()
+      MessagePlugin.info('ZIP 已保存，HTTPS 就绪后自动发布。')
       return
     }
     MessagePlugin.success(selected.value ? '已更新 ZIP，访问地址不变。' : '站点已发布。')
@@ -144,15 +162,16 @@ async function manage() {
   uploading.value = true
   error.value = ''
   try {
-    await api('/api/manual-sites/manage', { slug: action.row.slug, expected: action.row.release, operation: action.operation })
+    const result = await api('/api/manual-sites/manage', { slug: action.row.slug, expected: action.row.release, operation: action.operation })
     confirm.value = null
-    result.value = null
-    MessagePlugin.success({ unpublish: '站点已下线，产物仍保留。', reopen: '站点已重新开启，原地址已恢复。', delete: '站点产物已删除，记录已保留。' }[action.operation])
-    await refresh()
+    const deleted = result.domainReleased === false ? '产物已删除，域名尚未确认解绑。系统每小时重试。'
+      : result.domainReleased ? '已删除产物并解绑域名。DNS 更新后可复用原地址。' : '站点产物已删除，记录已保留。'
+    MessagePlugin.success({ unpublish: '站点已下线，产物仍保留。', reopen: '站点已重新开启，原地址已恢复。', delete: deleted }[action.operation])
+    refreshList()
   } catch (reason) { failure(reason) }
   finally { uploading.value = false }
 }
-onMounted(refresh)
+onMounted(refreshList)
 </script>
 
 <template>
@@ -166,7 +185,7 @@ onMounted(refresh)
       </div>
     </div>
     <t-alert v-if="error" theme="error" :message="error" />
-    <t-alert v-if="result?.url" theme="success"><a :href="result.url" target="_blank" rel="noopener noreferrer">{{ result.url }} ↗</a></t-alert>
+
     <t-dialog :visible="editor" :header="selected ? '更新 ZIP' : '新建站点'" width="min(540px, 94vw)"
       :confirm-btn="{ content: selected ? '上传并更新' : '新建并部署', loading: uploading, disabled: !valid }"
       :cancel-btn="{ disabled: uploading }" :close-btn="!uploading" :close-on-overlay-click="false"
@@ -198,24 +217,36 @@ onMounted(refresh)
           <small>根目录需包含 index.html。最大 100 MiB，解压后最多 300 MiB、5,000 项。</small>
         </div>
         <p v-if="mode === 'workers' && !selected" class="muted">首次部署会配置 DNS 和证书。验证未完成时，可使用相同地址重试。</p>
-        <p class="muted">产物发布满 30 天自动清理。删除后该地址仍保留占用。</p>
+        <p class="muted">产物发布满 30 天自动清理。删除记录会保留，地址回收后可重新创建。</p>
       </div>
     </t-dialog>
     <t-card title="站点管理" :bordered="false" class="table-card">
-      <template #actions><div class="settings-actions"><t-radio-group v-model="view" variant="default-filled" :options="[{ label: '站点', value: 'current' }, { label: '删除记录', value: 'deleted' }]" :disabled="loading || uploading" @change="result = null; refresh()" />
-        <t-button variant="outline" :loading="loading" :disabled="uploading" @click="refresh">刷新</t-button>
+      <template #actions><div class="settings-actions"><t-radio-group v-model="view" variant="default-filled" :options="[{ label: '站点', value: 'current' }, { label: '删除记录', value: 'deleted' }]" :disabled="loading || uploading" @change="refreshList()" />
+        <t-button variant="outline" :loading="loading" :disabled="uploading" @click="refreshList">刷新</t-button>
       </div></template>
-      <t-table row-key="slug" :data="rows" :columns="view === 'deleted' ? columns.slice(0, -1) : columns" :loading="loading" table-layout="auto" :pagination="{ defaultPageSize: 10, total: rows.length }" empty="暂无站点记录">
+      <t-table :row-key="view === 'deleted' ? 'deletionId' : 'slug'" :data="rows" :columns="view === 'deleted' ? columns.slice(0, -1) : columns" :loading="loading" table-layout="auto" :pagination="{ current: page, defaultPageSize: 10, total: rows.length }" @page-change="page = $event.current" empty="暂无站点记录">
         <template #url="{ row }">
           <a v-if="row.status === 'online'" :href="row.url" target="_blank" rel="noopener noreferrer">{{ row.host }} ↗</a>
           <span v-else>{{ row.host }}</span>
           <div><t-tag size="small" variant="light">管理员手动部署</t-tag></div>
         </template>
-        <template #status="{ row }"><t-tag :theme="row.status === 'online' ? 'success' : row.status === 'deleted' ? 'default' : 'warning'">{{ { online: '已发布', offline: '已下线', deleted: '已删除' }[row.status] }}</t-tag></template>
-        <template #deployment="{ row }"><div>{{ row.actor }}</div><div>部署 {{ formatTime(row.deployedAt) }}</div><div>{{ row.deletedAt ? '删除 ' + formatTime(row.deletedAt) : '到期 ' + formatTime(row.expiresAt) }}</div><small :title="row.digest">ZIP SHA-256 {{ row.digest?.slice(0, 12) }}</small></template>
-        <template #bytes="{ row }">{{ formatBytes(row.bytes) }}<span v-if="row.quotaBytes"> / {{ formatBytes(row.quotaBytes) }}</span></template>
+        <template #status="{ row }">
+          <t-tag v-if="row.task" :theme="row.task.phase === 'failed' ? 'danger' : 'warning'">{{ row.task.phase === 'failed' ? '部署失败' : '等待 HTTPS' }}</t-tag>
+          <t-tag v-else :theme="row.status === 'online' ? 'success' : row.status === 'deleted' ? 'default' : 'warning'">{{ { online: '已发布', offline: '已下线', deleted: '已删除' }[row.status] }}</t-tag>
+          <div v-if="row.task && row.status === 'online'">旧版在线</div>
+        </template>
+        <template #deployment="{ row }">
+          <template v-if="row.task">
+            <div>提交 {{ formatTime(row.task.created * 1000) }}</div>
+            <div v-if="row.task.phase === 'failed'">{{ row.task.message }} 可在 {{ formatTime((row.task.created + 86400) * 1000) }} 前重试。</div>
+            <div v-else>{{ queue.paused ? '已暂停自动刷新，后台仍在发布。可点击刷新查看进度。' : '正在等待 HTTPS 证书和回源验证，完成后自动发布。' }}</div>
+          </template>
+          <template v-else><div>{{ row.actor }}</div><div>部署 {{ formatTime(row.deployedAt) }}</div><div>{{ row.deletedAt ? '删除 ' + formatTime(row.deletedAt) : '到期 ' + formatTime(row.expiresAt) }}</div><small :title="row.digest">ZIP SHA-256 {{ row.digest?.slice(0, 12) }}</small></template>
+        </template>
+        <template #bytes="{ row }">{{ row.bytes == null ? '—' : formatBytes(row.bytes) }}<span v-if="row.quotaBytes"> / {{ formatBytes(row.quotaBytes) }}</span></template>
         <template #operation="{ row }">
-          <div v-if="row.status !== 'deleted'" class="settings-actions">
+          <t-button v-if="row.task?.phase === 'failed'" size="small" variant="outline" :loading="queue.retrying === row.task.job" :disabled="!!queue.retrying" @click="queue.retry(row.task)">重试部署</t-button>
+          <div v-if="row.release && row.status !== 'deleted'" class="settings-actions">
             <t-button size="small" variant="outline" :disabled="uploading" @click="edit(row)">更新 ZIP</t-button>
             <t-button size="small" :variant="row.status === 'online' ? 'outline' : 'base'" :theme="row.status === 'online' ? 'warning' : 'primary'" :disabled="uploading" @click="confirm = { row, operation: row.status === 'online' ? 'unpublish' : 'reopen' }">{{ row.status === 'online' ? '下线' : '重新开启' }}</t-button>
             <t-button size="small" theme="danger" variant="outline" :disabled="uploading" @click="confirm = { row, operation: 'delete' }">删除</t-button>
@@ -251,7 +282,8 @@ onMounted(refresh)
       </div>
     </t-dialog>
     <t-dialog :visible="Boolean(confirm)" :header="confirm?.operation === 'delete' ? '删除站点产物' : '确认站点操作'" :confirm-btn="{ loading: uploading, theme: confirm?.operation === 'delete' ? 'danger' : 'primary' }" :close-on-overlay-click="!uploading" :cancel-btn="{ disabled: uploading }" @confirm="manage" @close="!uploading && (confirm = null)">
-      <p>{{ confirm?.row.host }}</p><p>{{ confirm?.operation === 'delete' ? '将永久删除该站点所有部署产物，保留地址和删除记录。此操作无法恢复。' : confirm?.operation === 'unpublish' ? '公网将不能访问此站点，产物保留至原到期时间。' : '使用保留的产物恢复原地址，不延长到期时间。' }}</p>
+      <p>{{ confirm?.row.host }}</p><p>{{ confirm?.operation === 'delete' ? '站点将立即下线，所有部署产物永久删除。删除记录保留。复用地址后，旧链接将指向新内容。' : confirm?.operation === 'unpublish' ? '公网将不能访问此站点，产物保留至原到期时间。' : '使用保留的产物恢复原地址，不延长到期时间。' }}</p>
+      <p v-if="confirm?.operation === 'delete' && mode === 'workers'">系统将尝试解绑本站域名，失败后每小时重试。解绑并确认 DNS 无冲突后可重新创建。共享证书、Tunnel 和独立 DNS 记录不受影响。</p>
     </t-dialog>
   </section>
 </template>
