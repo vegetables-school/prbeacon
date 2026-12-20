@@ -81,6 +81,24 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.throws(() => readAccessLogin({ ...env, PRBEACON_ACCESS_LOGIN_TEAM: 'example.test' }), /团队域名/)
   const accessLogin = readAccessLogin(env)
   assert.throws(() => serveAdmin({ directory, port, accessLogin: { ...accessLogin, port } }), /端口必须/)
+  let expectedToken
+  let stableQueries = 0
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === 'https://api.github.com/repos/example-org/prbeacon/releases/latest') {
+      stableQueries++
+      return new Response(null, { status: 404 })
+    }
+    if (url === 'https://api.github.com/repos/example-org/prbeacon/pulls?state=open&per_page=10&page=1') {
+      return Response.json([])
+    }
+    assert.equal(new URL(url).hostname, 'ghcr.io')
+    if (new URL(url).pathname === '/token') {
+      return options.headers?.Authorization === 'Basic ' + Buffer.from('fixture-reader:' + expectedToken).toString('base64')
+        ? Response.json({ token: 'pull-token' }) : new Response(expectedToken, { status: 403 })
+    }
+    assert.equal(options.headers.Authorization, 'Bearer pull-token')
+    return new Response(null, { status: 404 })
+  })
   const startServer = () => serveAdmin({ directory, port, accessLogin, fetchAccessKeys: keys,
   })
   let server = startServer()
@@ -167,10 +185,14 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   const [cleared, session] = cookies(completions.find((entry) => entry.status === 200))
   assert.match(cleared, /=$/)
   const headers = { cookie: session }
-  for (const route of ['/api/manual-sites/deploy', '/api/manual-sites/manage', '/api/manual-domains', '/api/worker-usage']) {
+  for (const route of ['/api/manual-sites/deploy', '/api/manual-sites/manage', '/api/manual-domains', '/api/worker-usage', '/api/updates/automatic', '/api/updates/check-stable', '/api/updates/check-preview']) {
     assert.equal((await local(route, { ...headers, origin: publicOrigin }, {})).status, 403)
     assert.equal((await remote(route, token(), { origin: publicOrigin }, {})).status, 404)
   }
+  const policy = { repository: 'example-org/prbeacon', channel: 'preview', enabled: '1', minutes: '10' }
+  assert.equal((await local('/api/updates/automatic', { origin }, policy)).status, 401)
+  assert.equal((await local('/api/updates/automatic', { ...headers, origin }, policy)).status, 409)
+  assert.equal((await local('/api/updates/automatic', { ...headers, origin }, { ...policy, enabled: '0' })).status, 200)
   const ghcr = { repository: 'example-org/prbeacon', username: 'fixture-reader', token: 'ghp_fixture' }
   const credentialPath = '/api/updates/ghcr-credentials'
   assert.equal((await remote(credentialPath, token(), { origin: publicOrigin }, ghcr)).status, 404)
@@ -178,22 +200,29 @@ test('Access MFA mode isolates the callback, hands off once to the original brow
   assert.equal((await local(credentialPath, { ...headers, origin: publicOrigin }, ghcr)).status, 403)
   assert.equal((await local(credentialPath, { ...headers, origin }, { ...ghcr, repository: 'other/prbeacon' })).status, 409)
   assert.equal((await local('/api/audit')).status, 401)
-  let expectedToken = ghcr.token
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(new URL(url).hostname, 'ghcr.io')
-    if (new URL(url).pathname === '/token') {
-      return options.headers?.Authorization === 'Basic ' + Buffer.from('fixture-reader:' + expectedToken).toString('base64')
-        ? Response.json({ token: 'pull-token' }) : new Response(expectedToken, { status: 403 })
-    }
-    assert.equal(options.headers.Authorization, 'Bearer pull-token')
-    return new Response(null, { status: 404 })
-  })
+  expectedToken = ghcr.token
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const checked = await local('/api/updates/check-stable', { ...headers, origin }, {})
+    assert.deepEqual(JSON.parse(checked.body), { candidate: null })
+  }
+  assert.equal(stableQueries, 2)
   const saved = await local(credentialPath, { ...headers, origin }, ghcr)
   assert.equal(saved.status, 200)
   assert.deepEqual(JSON.parse(saved.body), { ghcrCredentialsConfigured: true })
   assert.equal((await stat(join(directory, '.local', 'ghcr-example-org@prbeacon.credentials'))).mode & 0o777, 0o600)
   const checkGhcr = () => local('/api/updates/check-preview', { ...headers, origin }, {})
-  assert.deepEqual(JSON.parse((await checkGhcr()).body), { candidate: null })
+  const [formal, preview, tests] = await Promise.all([
+    local('/api/updates/check-stable', { ...headers, origin }, {}),
+    checkGhcr(),
+    local('/api/updates/test-builds?page=1', headers),
+  ])
+  assert.deepEqual(JSON.parse(formal.body), { candidate: null })
+  assert.deepEqual(JSON.parse(preview.body), { candidate: null })
+  assert.deepEqual(JSON.parse(tests.body), { pulls: [], page: 1, hasNext: false })
+  assert.equal(stableQueries, 3)
+  const updateStatus = JSON.parse((await local('/api/updates/status', headers)).body)
+  assert.equal(updateStatus.automatic.nextAt, null)
+  assert.equal(updateStatus.status, null)
   expectedToken = 'ghp_fixture_rotated'
   const denied = await checkGhcr()
   assert.equal(denied.status, 502)

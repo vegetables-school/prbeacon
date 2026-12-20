@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { serviceInvocation } from '../bin/deployment.mjs'
 import { activeVersion, configuredReleaseSource, githubReleases, imageName, readJson, releaseDirectory, saveRegistryCredentials, saveReleaseSource, validateVersion, versionPath } from '../bin/releases.mjs'
 import { activateRelease, downloadAsset, recoverInterruptedUpdate, releaseSignaturePayload, stageRelease } from '../bin/update-install.mjs'
 
@@ -288,6 +289,59 @@ test('stages a matching bundle and publisher image and rejects a mismatched comm
   await stageRelease(root, source, candidate, keyFile)
   assert.deepEqual(readJson(join(releaseDirectory(root, stable.tag), 'prbeacon-version.json')), { ...stable, publisherUpdateProtocol: 1 })
   assert.equal(activeVersion(root), null)
+})
+
+test('signed admin-only release keeps live stack pinned through rollback and later Compose calls', async t => {
+  const root = temporary(t)
+  const old = releaseDirectory(root, oldVersion.tag)
+  const input = join(root, 'input')
+  const paths = ['compose.yaml', 'compose.release.yaml', 'Caddyfile', 'Caddyfile.routes', 'Dockerfile',
+    '.dockerignore', 'requirements.txt', 'preview/publish.py', 'bootstrap/bin/prbeacon.mjs',
+    'bootstrap/admin-ui/dist/index.html', 'prbeacon-version.json']
+  for (const dir of ['preview', 'bootstrap/bin', 'bootstrap/admin-ui/dist']) mkdirSync(join(old, dir), { recursive: true })
+  for (const path of paths) writeFileSync(join(old, path), 'fixture')
+  writeFileSync(join(old, 'prbeacon-version.json'), JSON.stringify({ ...oldVersion, publisherUpdateProtocol: 1 }))
+  writeFileSync(versionPath(root, 'installed-version'), JSON.stringify({ current: oldVersion, previous: null }))
+  cpSync(old, input, { recursive: true })
+  writeFileSync(join(input, 'bootstrap/admin-ui/dist/index.html'), 'new admin')
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const key = join(root, 'release.pub')
+  writeFileSync(key, publicKey.export({ type: 'spki', format: 'pem' }))
+  const repository = 'example-org/prbeacon'
+  const requests = []
+  async function stage(version) {
+    const archive = join(root, 'bundle.tar.gz')
+    writeFileSync(join(input, 'prbeacon-version.json'), JSON.stringify({ ...version, publisherUpdateProtocol: 1 }))
+    execFileSync('tar', ['-czf', archive, '-C', input, ...paths], { env: { ...process.env, COPYFILE_DISABLE: '1' } })
+    const files = { bundle: readFileSync(archive), image: Buffer.from('publisher') }
+    const asset = id => ({ id, size: files[id].length, digest: sha256(files[id]) })
+    const candidate = { ...version, bundle: asset('bundle'), image: asset('image') }
+    files.signature = sign(null, releaseSignaturePayload(repository, candidate), privateKey)
+    candidate.signature = asset('signature')
+    return stageRelease(root, { repository, asset: async ({ id }) => {
+      requests.push(id)
+      if (id === 'image') throw new Error('full switch requested')
+      return new Response(files[id])
+    } }, candidate, key)
+  }
+  const staged = await stage(stable)
+  assert.deepEqual(staged, { adminOnly: true })
+  assert.deepEqual(requests, ['signature', 'bundle'])
+  const options = { ...staged, stopAdmin() {}, checkStack: assert.fail, stopStackPublisher: assert.fail, restartStack: assert.fail }
+  const starts = []
+  await activateRelease(root, stable, async (_, version) => {
+    starts.push(version.tag)
+    if (version.tag === stable.tag) throw new Error('unhealthy')
+  }, options)
+  assert.deepEqual(starts, [stable.tag, oldVersion.tag])
+  assert.deepEqual(activeVersion(root).current, oldVersion)
+  assert.equal(readJson(versionPath(root, 'update-result')).phase, 'error')
+  await activateRelease(root, stable, async () => {}, options)
+  assert.deepEqual(activeVersion(root).current.stack, oldVersion)
+  assert.equal(serviceInvocation(root, root, ['ps']).env.PREVIEW_PUBLISHER_IMAGE, imageName(oldVersion.tag))
+  writeFileSync(join(input, 'preview/publish.py'), 'changed runtime')
+  await assert.rejects(stage(preview), /full switch requested/)
+  assert.equal(requests.at(-1), 'image')
 })
 
 test('activates a version only after both health checks and rolls back when the new admin fails', async (t) => {

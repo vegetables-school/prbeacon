@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { MessagePlugin, Space as TSpace, Table as TTable } from 'tdesign-vue-next'
+import { MessagePlugin, RadioGroup as TRadioGroup, Select as TSelect, Space as TSpace, Switch as TSwitch, Table as TTable } from 'tdesign-vue-next'
 import { api } from '../api'
 import { formatTime } from '../format'
 
@@ -32,6 +32,26 @@ const testColumns = [
   { colKey: 'artifact', title: 'Linux AMD64 安装包', minWidth: 220 },
 ]
 const checking = ref(false)
+const saving = ref(false)
+const policy = ref({ enabled: false, channel: 'stable', minutes: 10 })
+const channelOptions = channels.map(({ title, key }) => ({ label: title, value: key }))
+const intervals = [10, 15, 30, 60].map(value => ({ value, label: '每 ' + value + ' 分钟' }))
+const policyChanged = computed(() => Object.keys(policy.value).some(key => policy.value[key] !== info.value?.automatic?.[key]))
+function applyPolicy({ enabled, channel, minutes }) {
+  policy.value = { enabled, channel, minutes }
+}
+async function savePolicy() {
+  if (saving.value || installing.value) return
+  saving.value = true
+  try {
+    info.value.automatic = await api('/api/updates/automatic', {
+      ...policy.value, enabled: policy.value.enabled ? '1' : '0', repository: info.value.repository,
+    })
+    applyPolicy(info.value.automatic)
+    MessagePlugin.success(policy.value.enabled ? '自动更新已启用。' : '自动更新已关闭。')
+  } catch (error) { failure(error) }
+  finally { saving.value = false }
+}
 const installing = ref(false)
 const confirmation = ref(null)
 const installError = ref('')
@@ -59,6 +79,7 @@ async function refresh() {
   loadError.value = ''
   try {
     info.value = await api('/api/updates')
+    if (info.value.automatic) applyPolicy(info.value.automatic)
     if (info.value.status?.phase === 'running') {
       installing.value = true
       await followUpdate()
@@ -69,16 +90,30 @@ async function refresh() {
   }
 }
 
-async function checkPreview() {
-  checking.value = true
+async function checkChannel(channel) {
+  let result
   try {
-    preview.value = await api('/api/updates/check-preview', {})
+    result = await api('/api/updates/check-' + channel, {})
   } catch (error) {
     if (error.status === 401) emit('unauthorized')
-    preview.value = { error: error.message }
-  } finally {
-    checking.value = false
+    result = { error: error.message }
   }
+  if (channel === 'preview') preview.value = result
+  else info.value.stable = result
+}
+
+async function checkNow() {
+  if (checking.value || checkingTests.value || installing.value) return
+  checking.value = true
+  try {
+    await Promise.all([checkChannel('stable'), checkChannel('preview'), checkTests(1)])
+    if (disposed) return
+    if (info.value.stable?.error || preview.value?.error || testError.value) {
+      MessagePlugin.warning('部分版本信息读取失败，请查看对应提示。')
+    } else {
+      MessagePlugin.success('已刷新正式版、预览版和开放 PR 列表。')
+    }
+  } finally { checking.value = false }
 }
 
 async function checkTests(page = 1) {
@@ -111,7 +146,7 @@ async function followUpdate() {
       }
       continue
     }
-    if (status?.phase === 'success' || status?.phase === 'error') {
+    if (['success', 'error', 'deferred'].includes(status?.phase)) {
       sessionStorage.setItem('prbeacon-update-result', JSON.stringify(status))
       window.location.reload()
       return
@@ -139,7 +174,27 @@ async function install() {
   }
 }
 
+let statusTimer
+async function refreshStatus() {
+  if (document.hidden || !info.value?.automatic?.enabled || saving.value || installing.value || policyChanged.value) return
+  try {
+    const data = await api('/api/updates/status')
+    if (disposed || saving.value || installing.value || policyChanged.value) return
+    if (data.current?.sha !== info.value.current?.sha) return window.location.reload()
+    info.value.automatic = data.automatic
+    info.value.status = data.status
+    if (data.status?.phase === 'running') {
+      installing.value = true
+      await followUpdate()
+    }
+  } catch (error) {
+    // The supervisor may be replacing the admin process.
+    if (error.status === 401) emit('unauthorized')
+  }
+}
+
 onMounted(() => {
+  statusTimer = setInterval(refreshStatus, 15000)
   const result = sessionStorage.getItem('prbeacon-update-result')
   if (result) {
     sessionStorage.removeItem('prbeacon-update-result')
@@ -149,14 +204,17 @@ onMounted(() => {
   }
   refresh()
 })
-onUnmounted(() => { disposed = true })
+onUnmounted(() => { disposed = true; clearInterval(statusTimer) })
 </script>
 
 <template>
   <section>
     <div class="page-heading">
       <div><h1>版本更新</h1><p v-if="info?.repository">更新源 {{ info.repository }}</p></div>
-      <t-button href="/settings#update-source" variant="outline">配置更新源</t-button>
+      <t-space>
+        <t-button href="/settings#update-source" variant="outline">配置更新源</t-button>
+        <t-button theme="primary" :loading="checking" :disabled="!info?.configured || installing || checkingTests" @click="checkNow">立即检测</t-button>
+      </t-space>
     </div>
     <t-alert v-if="loadError" theme="error" :message="loadError">
       <template #operation><t-button variant="text" @click="refresh">重试</t-button></template>
@@ -169,20 +227,34 @@ onUnmounted(() => { disposed = true })
             <p><code class="commit">{{ info.current.sha }}</code></p>
           </template>
           <p v-else class="muted">当前安装包没有版本标识。</p>
-          <t-alert v-if="installing || info.status" :theme="installing ? 'info' : info.status.phase === 'error' ? 'error' : 'success'"
+          <t-alert v-if="installing || info.status" :theme="installing ? 'info' : info.status.phase === 'error' ? 'error' : info.status.phase === 'deferred' ? 'warning' : 'success'"
             :message="installing ? '正在安装并验证版本。后台可能短暂断开。' : info.status.message" />
         </t-card>
         <t-alert v-if="!info.configured" theme="info" message="请先在「发布配置」设置 PRBeacon 更新源。" />
         <template v-else>
           <t-alert v-if="!info.canInstall" theme="info" message="当前启动方式支持检测。安装需使用 admin-service.mjs 启动后台。" />
+          <t-card v-if="info.automatic" title="自动更新">
+            <template #actions>
+              <t-tag :theme="info.automatic.enabled && info.canSchedule ? 'success' : 'default'">
+                {{ info.automatic.enabled ? (info.canSchedule ? '已开启' : '已暂停') : '已关闭' }}
+              </t-tag>
+            </template>
+            <t-space break-line align="center">
+              <label>自动安装 <t-switch v-model="policy.enabled" :disabled="saving || installing || (!info.canSchedule && !policy.enabled)" /></label>
+              <t-radio-group v-model="policy.channel" :options="channelOptions" :disabled="saving || installing || !policy.enabled" />
+              <t-select v-model="policy.minutes" :options="intervals" :disabled="saving || installing || !policy.enabled" />
+              <t-button theme="primary" :loading="saving" :disabled="!policyChanged || installing" @click="savePolicy">保存设置</t-button>
+            </t-space>
+            <p v-if="!info.canSchedule" class="muted">自动更新需要新版监督进程、当前版本标识和签名公钥。仍可手动检测。</p>
+            <p class="muted">仅自动安装验签通过且提交领先的版本。仅后台变更时保留运行中的容器，完整升级可能短暂中断服务。手动检测不会触发安装。</p>
+            <p v-if="info.automatic.last" class="muted">上次自动检测 {{ formatTime(info.automatic.last.at) }} · {{ info.automatic.last.message }}</p>
+            <p v-if="info.automatic.nextAt" class="muted">下次自动检测 {{ formatTime(info.automatic.nextAt) }}</p>
+          </t-card>
           <t-card v-for="channel in channels" :key="channel.key" :title="channel.title">
-            <template v-if="channel.key === 'preview'" #actions>
-              <t-space>
-                <t-button v-if="info.canConfigureGhcr" variant="outline" :disabled="checking || installing" href="/settings#ghcr-credentials">
-                  {{ info.ghcrCredentialsConfigured ? '更新读取凭据' : '配置读取凭据' }}
-                </t-button>
-                <t-button variant="outline" :loading="checking" :disabled="installing" @click="checkPreview">检测最新版本</t-button>
-              </t-space>
+            <template #actions>
+              <t-button v-if="channel.key === 'preview' && info.canConfigureGhcr" variant="outline" :disabled="checking || installing" href="/settings#ghcr-credentials">
+                {{ info.ghcrCredentialsConfigured ? '更新读取凭据' : '配置读取凭据' }}
+              </t-button>
             </template>
             <p v-if="channel.key === 'preview' && ghcrDirectory" class="muted">
               GHCR 目录
@@ -225,21 +297,18 @@ onUnmounted(() => { disposed = true })
                     <a v-if="result.candidate.compareUrl" :href="result.candidate.compareUrl" target="_blank" rel="noopener noreferrer">查看差异</a>
                     <a :href="result.candidate.commitUrl" target="_blank" rel="noopener noreferrer">查看提交</a>
                   </t-space>
-                  <t-button v-if="info.canInstall && result.candidate.installable" class="install-button" theme="primary" :disabled="installing"
+                  <t-button v-if="info.canInstall && result.candidate.installable" class="install-button" theme="primary" :disabled="installing || checking"
                     @click="confirmation = { channel: channel.key, candidate: result.candidate }">
                     下载并安装
                   </t-button>
                 </div>
               </template>
               <p v-else class="muted">
-                {{ result ? (channel.key === 'stable' ? '暂无可安装的正式版。' : 'GHCR 暂无已发布的预览构建。') : '点击「检测最新版本」查询默认分支的 GHCR 预览构建。' }}
+                {{ result ? (channel.key === 'stable' ? '暂无可安装的正式版。' : 'GHCR 暂无已发布的预览构建。') : '点击「立即检测」查询默认分支的 GHCR 预览构建。' }}
               </p>
             </template>
           </t-card>
           <t-card title="测试版">
-            <template #actions>
-              <t-button variant="outline" :loading="checkingTests" @click="checkTests()">检查开放 PR</t-button>
-            </template>
             <p class="muted">下载开放 PR 当前提交的安装 ZIP，在独立环境试装。</p>
             <t-alert v-if="testError" theme="warning" :message="testError" />
             <t-table v-else-if="testBuilds" row-key="number" :data="testBuilds.pulls" :columns="testColumns"
@@ -263,12 +332,12 @@ onUnmounted(() => { disposed = true })
               </template>
               <template #empty><p class="muted">这一页没有开放 PR。</p></template>
             </t-table>
-            <p v-else class="muted">点击「检查开放 PR」加载配置仓库中的 PR。</p>
+            <p v-else class="muted">点击页面顶部的「立即检测」加载配置仓库中的 PR。</p>
             <div v-if="!testError && testBuilds && (testBuilds.page > 1 || testBuilds.hasNext)" class="release-actions test-pages">
-              <t-button variant="outline" size="small" :disabled="checkingTests || testBuilds.page === 1"
+              <t-button variant="outline" size="small" :disabled="checking || checkingTests || testBuilds.page === 1"
                 @click="checkTests(testBuilds.page - 1)">上一页</t-button>
               <span class="muted">第 {{ testBuilds.page }} 页</span>
-              <t-button variant="outline" size="small" :disabled="checkingTests || !testBuilds.hasNext"
+              <t-button variant="outline" size="small" :disabled="checking || checkingTests || !testBuilds.hasNext"
                 @click="checkTests(testBuilds.page + 1)">下一页</t-button>
             </div>
           </t-card>

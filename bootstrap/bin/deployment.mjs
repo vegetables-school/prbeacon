@@ -34,6 +34,7 @@ export function activeConfig(root) {
 }
 
 export function serviceInvocation(root, config, args, version = activeVersion(root)?.current) {
+  version = version?.stack ?? version
   const keyOwner = stat(join(config, 'tls', 'privkey.pem'))
   const code = codeDirectory(root, version)
   const tunnel = process.env.PRBEACON_PREVIEW_TUNNEL_ID

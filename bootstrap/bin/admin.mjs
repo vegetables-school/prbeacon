@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { certificateNames, hasConfig, readEnv, validateCertificate } from './config.mjs'
 import { cloudflareStatus, previewDomains, serveRepositoryDomains, listManualDomains, createManualDomain } from './cloudflare-domains.mjs'
 import { createAccessLogin, readAccessLogin } from './admin-access-login.mjs'
+import { automaticUpdates, saveUpdatePolicy } from './auto-updates.mjs'
 import { openAdminAudit } from './admin-audit.mjs'
 import { readRepositories } from './repositories.mjs'
 import { activeConfig } from './deployment.mjs'
@@ -80,6 +81,18 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
     return status
   }
 
+  const canSchedule = () => Boolean(canInstall() && version && process.env.PRBEACON_AUTO_UPDATE_PROTOCOL === '1' &&
+    process.env.PRBEACON_UPDATE_PUBLIC_KEY_FILE)
+  const automatic = automaticUpdates(directory, {
+    source: () => updates, current: version,
+    available: () => canSchedule() && !busy && updateResult()?.phase !== 'running',
+    submit(candidate) {
+      audit.record('system', 'auto-install', candidate.tag, 'requested')
+      submittedAt = Date.now()
+      process.send({ install: candidate })
+    },
+  })
+
   async function checkUpdates(channel) {
     const checker = updates
     const repository = source.repository
@@ -95,13 +108,13 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
     const installed = activeVersion(directory)
     const signatureStatus = !process.env.PRBEACON_UPDATE_PUBLIC_KEY_FILE ? 'key-missing'
       : candidate.signature?.size === 64 ? 'available' : 'unsigned'
-    const installable = signatureStatus === 'available' && !['same', 'behind'].includes(comparison) && ![installed?.current?.tag, installed?.previous?.tag, version?.tag].includes(tag)
+    const installable = signatureStatus === 'available' && !['same', 'behind'].includes(comparison) && ![installed?.current?.tag, installed?.previous?.tag, installed?.current?.stack?.tag, installed?.previous?.stack?.tag, version?.tag].includes(tag)
     candidates.set(channel, { selection, candidate, installable })
     return { candidate: { tag, sha, message, notes, comparison, publishedAt, commitUrl, compareUrl, aheadBy, behindBy, selection, installable, signatureStatus } }
   }
 
-  function checkStable() {
-    if (!stableCheck || Date.now() - stableCheckTime >= 10 * 60 * 1000) {
+  function checkStable(force = false) {
+    if (force || !stableCheck || Date.now() - stableCheckTime >= 10 * 60 * 1000) {
       stableCheckTime = Date.now()
       stableCheck = checkUpdates('stable').catch((error) => ({ error: error.message }))
     }
@@ -271,13 +284,13 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
           return json(500, { message: '无法读取审计记录。' })
         }
       }
-      if (url.pathname === '/api/updates/status') return json(200, { status: updateResult(), scheduler: canInstall() })
+      if (url.pathname === '/api/updates/status') return json(200, { status: updateResult(), scheduler: canInstall(), automatic: automatic.status(), current: version })
       if (url.pathname === '/api/updates') {
         return json(200, {
           current: version, configured: Boolean(updates), repository: source?.repository ?? null,
           ghcrCredentialsConfigured: Boolean(source?.ghcr?.managed || (source?.ghcr?.username && source.ghcr.tokenFile)),
           canConfigureGhcr: Boolean(source),
-          canInstall: canInstall(), status: updateResult(),
+          canInstall: canInstall(), status: updateResult(), canSchedule: canSchedule(), automatic: automatic.status(),
           stable: updates ? await checkStable() : null,
         })
       }
@@ -407,7 +420,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
       if (path === 'api/manual-domains') {
         if (busy || updateResult()?.phase === 'running') return json(409, { message: '后台任务正在运行，请稍后重试。' })
         const { label, terms } = await readForm(request)
-        if (busy || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
+        if (busy || updateResult()?.phase === 'running' || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
         busy = true
         record('manual-domain-create', label?.slice(0, 32), 'requested')
         try {
@@ -438,7 +451,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
         }
         // Identity comes from the verified Access configuration, never from the form.
         fields.actor = accessLogin.email
-        if (busy || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
+        if (busy || updateResult()?.phase === 'running' || !authorized()) return json(409, { message: '登录或任务状态已变更，请刷新后重试。' })
         busy = true
         const target = typeof fields.slug === 'string' ? fields.slug.slice(0, 65) : ''
         record('manual-site-' + operation, target, 'requested')
@@ -454,6 +467,20 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
           busy = false
         }
       }
+      if (path === 'api/updates/automatic') {
+        const fields = await readForm(request)
+        if (!authorized()) return json(401, { message: '请重新登录。' })
+        if (!source || fields.repository !== source.repository || busy || updateResult()?.phase === 'running') {
+          return json(409, { message: '后台忙或更新源已变更，请刷新后重试。' })
+        }
+        if (!['0', '1'].includes(fields.enabled)) return json(400, { message: '自动更新开关无效。' })
+        const policy = { enabled: fields.enabled === '1', channel: fields.channel, minutes: Number(fields.minutes) }
+        if (policy.enabled && !canSchedule()) return json(409, { message: '请先升级监督进程并配置更新签名公钥。' })
+        saveUpdatePolicy(directory, source.repository, policy)
+        automatic.start()
+        record('update-policy', policy.enabled ? policy.channel + '/' + policy.minutes : 'off')
+        return json(200, automatic.status())
+      }
       if (path === 'api/updates/source') {
         const { repository } = await readForm(request)
         if (updateResult()?.phase === 'running') return json(409, { message: '版本更新正在运行。' })
@@ -464,6 +491,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
           saveReleaseSource(directory, repository)
           source = configuredReleaseSource(directory)
           updates = source && githubReleases(source)
+          automatic.start()
           candidates.clear()
           stableCheck = undefined
           return json(200, { repository: source?.repository ?? '', fallback: environmentSource?.repository ?? '' })
@@ -490,8 +518,9 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
           return json(500, { message: '无法保存 GHCR 读取凭据。' })
         }
       }
-      if (path === 'api/updates/check-preview' || path === 'api/updates/install') {
+      if (path === 'api/updates/check-stable' || path === 'api/updates/check-preview' || path === 'api/updates/install') {
         if (!updates) return json(409, { message: '请先为服务配置发布仓库。' })
+        if (path.endsWith('check-stable')) return json(200, await checkStable(true))
         if (path.endsWith('check-preview')) {
           try {
             return json(200, await checkUpdates('preview'))
@@ -525,6 +554,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
   const sampler = setInterval(resources.sample, 2000)
   sampler.unref()
   server.once('close', () => {
+    automatic.stop()
     clearInterval(sampler)
     audit.close()
   })
@@ -538,6 +568,7 @@ export function serveAdmin({ directory, port, bundle, certificateEmail, fetchAcc
   access.callback.listen(accessLogin.port, '127.0.0.1', () => {
     server.listen(port, '127.0.0.1', () => {
       server.once('close', serveRepositoryDomains(directory, certificateEmail))
+      if (canSchedule()) automatic.start()
       console.log('管理后台 ' + origin)
     })
   })

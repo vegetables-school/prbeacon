@@ -7,8 +7,9 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 
+import { updatePolicy, uploadsActive } from './auto-updates.mjs'
 import { assertRootlessDocker } from './runtime.mjs'
-import { activeVersion, codeDirectory, configuredReleaseSource, githubReleases, releaseSource, runningVersion } from './releases.mjs'
+import { channelOf, activeVersion, codeDirectory, configuredReleaseSource, githubReleases, releaseSource, runningVersion } from './releases.mjs'
 import { activateRelease, recoverInterruptedUpdate, stageRelease, withDeploymentLock, writeUpdateResult } from './update-install.mjs'
 
 const args = process.argv.slice(2)
@@ -65,7 +66,7 @@ async function startAdmin(code, version) {
   if (shutdown) throw new Error('管理服务正在停止。')
   const args = ['admin', '--dir', root, '--port', String(port), ...(values.bundle ? ['--bundle'] : [])]
   const started = fork(join(code, 'bootstrap/bin/prbeacon.mjs'), args, {
-    env: { ...process.env, PRBEACON_SUPERVISED: '1', PRBEACON_DYNAMIC_UPDATE_SOURCE: '1', PRBEACON_SIGNED_UPDATES: '1' },
+    env: { ...process.env, PRBEACON_AUTO_UPDATE_PROTOCOL: '1', PRBEACON_SUPERVISED: '1', PRBEACON_DYNAMIC_UPDATE_SOURCE: '1', PRBEACON_SIGNED_UPDATES: '1' },
     stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
   })
   child = started
@@ -112,9 +113,20 @@ async function performUpdate(candidate) {
       if (!configured || configured.repository !== selected) {
         throw new Error('更新源已变更，请重新检测版本。')
       }
-      await stageRelease(root, githubReleases(configured), candidate)
+      if (candidate.automatic) {
+        const policy = updatePolicy(root, selected)
+        if (!policy.enabled || policy.channel !== channelOf(candidate.tag) ||
+            candidate.comparison !== 'ahead' || candidate.behindBy !== 0 || !(candidate.aheadBy > 0)) {
+          throw new Error('自动更新策略或版本已变更。')
+        }
+      }
+      const staged = await stageRelease(root, githubReleases(configured), candidate)
+      if (candidate.automatic && uploadsActive(root)) {
+        writeUpdateResult(root, { phase: 'deferred', deferredTag: candidate.tag, message: '上传正在进行，已推迟切换。' })
+        return
+      }
       if (shutdown) throw new Error('管理服务正在停止。')
-      await activateRelease(root, candidate, startAdmin, { stopAdmin })
+      await activateRelease(root, candidate, startAdmin, { stopAdmin, ...staged })
     })
   } catch (error) {
     writeUpdateResult(root, { phase: 'error', message: error.message })

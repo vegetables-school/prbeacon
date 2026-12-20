@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, createPublicKey, verify } from 'node:crypto'
-import { cpSync, createWriteStream, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statfsSync } from 'node:fs'
+import { cpSync, createWriteStream, readFileSync, readdirSync, mkdirSync, mkdtempSync, renameSync, rmSync, statfsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -107,6 +107,37 @@ async function verifyReleaseSignature(source, candidate, path, keyFile) {
   }
 }
 
+// Compare the verified bundle with the installed release, never a PR title
+// or a remote changed-files list. Unknown runtime files require a full switch.
+function runtimeFiles(dir) {
+  const hash = createHash('sha256')
+  const files = readdirSync(dir, { recursive: true }).sort()
+  for (const required of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile',
+    'Caddyfile.routes', '.dockerignore', 'requirements.txt', 'preview/publish.py']) {
+    if (!files.includes(required)) throw new Error('缺少运行文件。')
+  }
+  for (const path of files) {
+    const file = join(dir, path)
+    const info = stat(file)
+    if (info?.isDirectory()) continue
+    if (!info?.isFile()) throw new Error('版本目录包含非普通文件。')
+    if (path === 'prbeacon-version.json' || path === 'README.md' ||
+        path.startsWith('bootstrap/admin-ui/dist/') || path.startsWith('docs/') ||
+        /^bootstrap\/bin\/admin(?:-(?:access|access-login|audit|metrics|previews|visits))?\.mjs$/.test(path)) continue
+    hash.update(JSON.stringify([path, info.mode & 0o111, info.size]))
+    hash.update(readFileSync(file))
+  }
+  return hash.digest('hex')
+}
+
+function sameRuntime(root, before, code) {
+  if (!before?.current) return false
+  try {
+    const installed = codeDirectory(root, before.current.stack ?? before.current)
+    return runtimeFiles(installed) === runtimeFiles(code)
+  } catch { return false }
+}
+
 export async function stageRelease(root, source, candidate, keyFile = process.env.PRBEACON_UPDATE_PUBLIC_KEY_FILE) {
   validateVersion(candidate)
   assertRootlessDocker()
@@ -123,7 +154,6 @@ export async function stageRelease(root, source, candidate, keyFile = process.en
     const code = join(scratch, 'code')
     await verifyReleaseSignature(source, candidate, join(scratch, 'release.sig'), keyFile)
     await downloadAsset(source, candidate.bundle, bundle)
-    await downloadAsset(source, candidate.image, image)
     mkdirSync(code)
     unpack(bundle, code)
     const manifest = readJson(join(code, 'prbeacon-version.json'))
@@ -138,11 +168,16 @@ export async function stageRelease(root, source, candidate, keyFile = process.en
     const destination = releaseDirectory(root, candidate.tag)
     if (stat(destination)) {
       const old = validateVersion(readJson(join(destination, 'prbeacon-version.json')))
-      if (old.sha !== candidate.sha || [before?.current?.tag, before?.previous?.tag].includes(candidate.tag)) {
+      if (old.sha !== candidate.sha || [before?.current?.tag, before?.previous?.tag, before?.current?.stack?.tag, before?.previous?.stack?.tag].includes(candidate.tag)) {
         throw new Error('该版本目录已存在或正在用于回滚。请选择一个新的版本。')
       }
       rmSync(destination, { recursive: true })
     }
+    if (sameRuntime(root, before, code)) {
+      renameSync(code, destination)
+      return { adminOnly: true }
+    }
+    await downloadAsset(source, candidate.image, image)
     const expectedImage = imageName(candidate.tag)
     const loaded = command('docker', ['load', '-i', image])
     if (!loaded.split(/\r?\n/).includes('Loaded image: ' + expectedImage)) {
@@ -199,11 +234,14 @@ function restore(root, transaction, restartStack, stopStackPublisher) {
 }
 
 export async function activateRelease(root, candidate, startAdmin, {
-  restartStack = restartVersion, stopStackPublisher = stopPublisher, stopAdmin, checkStack = () => hasRunningVersionStack(root),
+  adminOnly = false, restartStack = restartVersion, stopStackPublisher = stopPublisher, stopAdmin, checkStack = () => hasRunningVersionStack(root),
 } = {}) {
   const before = activeVersion(root)
   const current = { tag: candidate.tag, sha: candidate.sha }
-  const transaction = { before, stack: checkStack(), candidate: current }
+  // Keep Compose (including later certificate reloads and rollback) pinned
+  // to the release whose publisher image and mounts are actually running.
+  if (adminOnly) current.stack = before.current.stack ?? before.current
+  const transaction = { before, stack: !adminOnly && checkStack(), candidate: current }
   replaceFile(pendingFile(root), JSON.stringify(transaction), 0o600)
   try {
     if (transaction.stack) {
@@ -245,7 +283,7 @@ export async function activateRelease(root, candidate, startAdmin, {
     return
   }
   finishUpdate(root)
-  writeUpdateResult(root, { phase: 'success', message: '版本已更新，健康检查通过。' })
+  writeUpdateResult(root, { phase: 'success', message: adminOnly ? '仅后台已更新，健康检查通过，上传和预览服务未重启。' : '版本已更新，健康检查通过。' })
 }
 
 export function recoverInterruptedUpdate(root) {

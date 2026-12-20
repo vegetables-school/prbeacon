@@ -20,6 +20,7 @@ const actions = {
   'manual-site-deploy': '上传手动站点', 'manual-site-retry': '重试部署', 'manual-domain-create': '创建站点分组',
   'manual-site-unpublish': '下线站点', 'manual-site-delete': '删除站点', 'manual-site-reopen': '重新开启站点',
   'preview-unpublish': '关闭预览', 'preview-reopen': '重新开启预览', 'preview-delete': '永久删除预览',
+  'update-policy': '设置自动更新', 'auto-install': '自动安装版本',
   'update-release-source': '修改更新源', 'update-ghcr-credentials': '更新 GHCR 读取凭据', 'install-version': '安装版本', save: '保存发布配置',
   'save-cloudflare': '保存预览域设置', 'save-rate-policy': '保存限额', 'enable-renewal': '配置证书',
   apply: '应用发布配置', restart: '重启发布服务', status: '查询发布服务',
